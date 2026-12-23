@@ -61,6 +61,18 @@ export async function resetPasswordEmail(email: string) {
   return sendPasswordResetEmail(auth, email.trim());
 }
 
+export async function sendVerificationEmail() {
+  if (!auth.currentUser) throw new Error('Sign in first.');
+  await sendEmailVerification(auth.currentUser);
+}
+
+export async function reloadCurrentUser() {
+  if (!auth.currentUser) return null;
+  await auth.currentUser.reload();
+  await auth.currentUser.getIdToken(true);
+  return auth.currentUser;
+}
+
 export async function signOutUser() {
   return fbSignOut(auth);
 }

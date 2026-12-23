@@ -96,6 +96,8 @@ export interface UserProfile {
   deliveryMode?: string;
   emailOtpVerified?: boolean;
   phoneOtpVerified?: boolean;
+  emailVerificationMethod?: string;
+  phoneVerificationMethod?: string;
   verifiedEmail?: string;
   verifiedPhone?: string;
   createdAt?: string;
@@ -105,11 +107,15 @@ export interface UserProfile {
 export interface OtpStatus {
   emailOtpVerified: boolean;
   phoneOtpVerified: boolean;
+  emailVerificationMethod?: string;
+  phoneVerificationMethod?: string;
   verifiedEmail: string;
   verifiedPhone: string;
   fullyVerified: boolean;
   emailProviderConfigured: boolean;
   smsProviderConfigured: boolean;
+  firebaseEmailAuthAvailable?: boolean;
+  sandboxAllowed?: boolean;
 }
 
 export interface Vendor {

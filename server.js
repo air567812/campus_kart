@@ -630,20 +630,55 @@ app.get('/api/events', async (req, res) => {
 const otpSendLimiter = rateLimit(12, 60_000);
 const otpVerifyLimiter = rateLimit(20, 60_000);
 
+function isEmailProviderConfigured() {
+  return Boolean(process.env.RESEND_API_KEY || process.env.SENDGRID_API_KEY);
+}
+
+function isSmsProviderConfigured() {
+  return Boolean(
+    (process.env.MSG91_AUTH_KEY && process.env.MSG91_TEMPLATE_ID) ||
+    (process.env.TWILIO_ACCOUNT_SID && process.env.TWILIO_AUTH_TOKEN && process.env.TWILIO_PHONE_NUMBER)
+  );
+}
+
 function getOtpStatus(profile, authUser) {
-  const emailOtpVerified = Boolean(profile?.emailOtpVerified === true);
-  const phoneOtpVerified = Boolean(profile?.phoneOtpVerified === true);
+  const sandboxAllowed = process.env.ALLOW_SANDBOX_OTP === 'true';
+  const firebaseEmailVerified = authUser?.email_verified === true;
+  const emailOtpLiveVerified =
+    profile?.emailOtpVerified === true &&
+    (profile?.emailVerificationMethod === 'email_otp' ||
+      profile?.emailVerificationMethod === 'firebase_email_link' ||
+      sandboxAllowed);
+  const emailOtpVerified = Boolean(firebaseEmailVerified || emailOtpLiveVerified);
+
+  const phoneOtpVerified = Boolean(
+    profile?.phoneOtpVerified === true &&
+      (profile?.phoneVerificationMethod === 'sms_otp' || sandboxAllowed)
+  );
+
+  const emailVerificationMethod = firebaseEmailVerified
+    ? 'firebase_email_link'
+    : emailOtpLiveVerified
+    ? profile?.emailVerificationMethod || 'email_otp'
+    : '';
+  const phoneVerificationMethod = phoneOtpVerified
+    ? profile?.phoneVerificationMethod || 'sms_otp'
+    : '';
+
   return {
     emailOtpVerified,
     phoneOtpVerified,
-    verifiedEmail: profile?.verifiedEmail || authUser?.email || '',
+    emailVerificationMethod,
+    phoneVerificationMethod,
+    verifiedEmail: firebaseEmailVerified
+      ? authUser.email || ''
+      : profile?.verifiedEmail || authUser?.email || '',
     verifiedPhone: profile?.verifiedPhone || profile?.phone || '',
     fullyVerified: emailOtpVerified && phoneOtpVerified,
-    emailProviderConfigured: Boolean(process.env.RESEND_API_KEY || process.env.SENDGRID_API_KEY),
-    smsProviderConfigured: Boolean(
-      (process.env.MSG91_AUTH_KEY && process.env.MSG91_TEMPLATE_ID) ||
-      (process.env.TWILIO_ACCOUNT_SID && process.env.TWILIO_AUTH_TOKEN && process.env.TWILIO_PHONE_NUMBER)
-    ),
+    emailProviderConfigured: isEmailProviderConfigured(),
+    smsProviderConfigured: isSmsProviderConfigured(),
+    firebaseEmailAuthAvailable: true,
+    sandboxAllowed,
   };
 }
 
@@ -737,12 +772,77 @@ async function deliverSmsOtp(phoneE164, code) {
   return { mode: 'sandbox' };
 }
 
+// Real Firebase inbox email verification sync (uses cryptographically signed decoded.email_verified)
+app.post('/api/auth/email/sync-verification', requireAuth, async (req, res) => {
+  try {
+    if (req.authUser.email_verified !== true) {
+      return res.status(400).json({
+        error: 'Email is not verified yet. Open the verification link sent to your inbox, then tap Check Again.',
+        code: 'EMAIL_NOT_VERIFIED',
+        otpStatus: getOtpStatus(req.profile, req.authUser),
+      });
+    }
+    const uid = req.authUser.uid;
+    const ts = nowIso();
+    const emailLower = String(req.authUser.email || '').toLowerCase();
+    const profileRef = db.collection('userProfiles').doc(uid);
+    const pSnap = await profileRef.get();
+    const baseProfile = pSnap.exists
+      ? pSnap.data()
+      : {
+          uid,
+          email: emailLower,
+          displayName: req.authUser.name || emailLower.split('@')[0],
+          photoURL: req.authUser.picture || '',
+          collegeId: 'parul-university',
+          role: 'student',
+          collegeIdNumber: 'PENDING',
+          verificationStatus: 'pending',
+          savedAddresses: [],
+          wishlist: [],
+          favoriteVendors: [],
+          createdAt: ts,
+        };
+
+    const patch = {
+      emailOtpVerified: true,
+      emailVerificationMethod: 'firebase_email_link',
+      verifiedEmail: emailLower,
+      emailVerifiedAt: ts,
+      updatedAt: ts,
+    };
+    const updatedProfile = { ...baseProfile, ...patch };
+    await profileRef.set(updatedProfile, { merge: true });
+
+    await writeAudit({
+      collegeId: updatedProfile.collegeId || 'platform',
+      actor: { uid, email: emailLower, role: updatedProfile.role || 'user' },
+      action: 'EMAIL_VERIFIED_REAL',
+      resourceType: 'userProfile',
+      resourceId: uid,
+      details: `${emailLower} verified via Firebase inbox verification`,
+    });
+
+    res.json({ ok: true, profile: updatedProfile, otpStatus: getOtpStatus(updatedProfile, req.authUser) });
+  } catch (err) {
+    console.error('Email sync error:', err.message);
+    res.status(500).json({ error: err.message || 'Could not sync email verification.' });
+  }
+});
+
 app.post('/api/auth/otp/send', otpSendLimiter, requireAuth, async (req, res) => {
   try {
     const uid = req.authUser.uid;
     const channel = req.body.channel === 'phone' ? 'phone' : 'email';
+    const sandboxAllowed = process.env.ALLOW_SANDBOX_OTP === 'true';
     let target = '';
     if (channel === 'email') {
+      if (!isEmailProviderConfigured() && !sandboxAllowed) {
+        return res.status(503).json({
+          error: 'Email OTP provider (Resend/SendGrid) not configured. Use the real Firebase inbox verification link instead.',
+          code: 'EMAIL_OTP_PROVIDER_NOT_CONFIGURED',
+        });
+      }
       target = String(req.authUser.email || req.body.target || '').trim().toLowerCase();
       if (!target || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(target)) {
         return res.status(400).json({ error: 'Valid email address required.' });
@@ -751,6 +851,12 @@ app.post('/api/auth/otp/send', otpSendLimiter, requireAuth, async (req, res) => 
         return res.status(400).json({ error: 'Email OTP must match your signed-in account email.' });
       }
     } else {
+      if (!isSmsProviderConfigured() && !sandboxAllowed) {
+        return res.status(503).json({
+          error: 'Live SMS OTP provider is not configured yet. Add MSG91 (MSG91_AUTH_KEY & MSG91_TEMPLATE_ID) or Twilio (TWILIO_ACCOUNT_SID, TWILIO_AUTH_TOKEN, TWILIO_PHONE_NUMBER) to send real SMS OTPs.',
+          code: 'SMS_PROVIDER_NOT_CONFIGURED',
+        });
+      }
       target = normalizePhone(req.body.target);
       if (!target) {
         return res.status(400).json({ error: 'Enter a valid 10-digit mobile number (e.g. 9876543210).' });
@@ -763,6 +869,13 @@ app.post('/api/auth/otp/send', otpSendLimiter, requireAuth, async (req, res) => 
     const expiresAt = Date.now() + 10 * 60_000;
 
     const delivery = channel === 'email' ? await deliverEmailOtp(target, code) : await deliverSmsOtp(target, code);
+
+    if (delivery.mode !== 'live' && !sandboxAllowed) {
+      return res.status(503).json({
+        error: `Live ${channel.toUpperCase()} OTP delivery is not configured.`,
+        code: channel === 'phone' ? 'SMS_PROVIDER_NOT_CONFIGURED' : 'EMAIL_OTP_PROVIDER_NOT_CONFIGURED',
+      });
+    }
 
     await db.collection('otpChallenges').doc(`${uid}_${channel}`).set({
       uid,
@@ -785,11 +898,9 @@ app.post('/api/auth/otp/send', otpSendLimiter, requireAuth, async (req, res) => 
       mode: delivery.mode,
       expiresInSec: 600,
     };
-    if (delivery.mode === 'sandbox') {
+    if (delivery.mode === 'sandbox' && sandboxAllowed) {
       resp.sandboxOtp = code;
-      resp.notice = channel === 'email'
-        ? 'Live Email OTP provider not configured yet — showing sandbox OTP for prototype testing.'
-        : 'Live SMS OTP provider not configured yet — showing sandbox OTP for prototype testing.';
+      resp.notice = 'Sandbox OTP mode explicitly enabled via ALLOW_SANDBOX_OTP=true.';
     }
     res.json(resp);
   } catch (err) {
@@ -802,6 +913,7 @@ app.post('/api/auth/otp/verify', otpVerifyLimiter, requireAuth, async (req, res)
   try {
     const uid = req.authUser.uid;
     const channel = req.body.channel === 'phone' ? 'phone' : 'email';
+    const sandboxAllowed = process.env.ALLOW_SANDBOX_OTP === 'true';
     const code = String(req.body.code || '').replace(/\D/g, '');
     if (code.length !== 6) {
       return res.status(400).json({ error: 'Enter the 6-digit OTP code.' });
@@ -813,6 +925,12 @@ app.post('/api/auth/otp/verify', otpVerifyLimiter, requireAuth, async (req, res)
       return res.status(400).json({ error: `Request a ${channel} OTP first.` });
     }
     const ch = snap.data();
+    if (ch.mode !== 'live' && !sandboxAllowed) {
+      return res.status(403).json({
+        error: 'Sandbox OTPs are disabled. Please verify using a live SMS/Email provider.',
+        code: 'REAL_OTP_REQUIRED',
+      });
+    }
     if (ch.verified) {
       return res.json({ ok: true, otpStatus: getOtpStatus(req.profile, req.authUser) });
     }
@@ -855,8 +973,21 @@ app.post('/api/auth/otp/verify', otpVerifyLimiter, requireAuth, async (req, res)
 
     const patch =
       channel === 'email'
-        ? { emailOtpVerified: true, verifiedEmail: ch.target, emailVerifiedAt: ts, updatedAt: ts }
-        : { phoneOtpVerified: true, verifiedPhone: ch.target, phone: ch.target, phoneVerifiedAt: ts, updatedAt: ts };
+        ? {
+            emailOtpVerified: true,
+            emailVerificationMethod: ch.mode === 'live' ? 'email_otp' : 'sandbox_email',
+            verifiedEmail: ch.target,
+            emailVerifiedAt: ts,
+            updatedAt: ts,
+          }
+        : {
+            phoneOtpVerified: true,
+            phoneVerificationMethod: ch.mode === 'live' ? 'sms_otp' : 'sandbox_sms',
+            verifiedPhone: ch.target,
+            phone: ch.target,
+            phoneVerifiedAt: ts,
+            updatedAt: ts,
+          };
 
     const updatedProfile = { ...baseProfile, ...patch };
     await profileRef.set(updatedProfile, { merge: true });
