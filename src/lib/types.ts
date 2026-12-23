@@ -96,6 +96,7 @@ export interface UserProfile {
   deliveryMode?: string;
   emailOtpVerified?: boolean;
   phoneOtpVerified?: boolean;
+  phoneVerificationStatus?: 'verified' | 'awaiting_sms_gateway' | 'unverified';
   emailVerificationMethod?: string;
   phoneVerificationMethod?: string;
   verifiedEmail?: string;
@@ -107,11 +108,14 @@ export interface UserProfile {
 export interface OtpStatus {
   emailOtpVerified: boolean;
   phoneOtpVerified: boolean;
+  phoneSaved?: boolean;
+  phoneVerificationStatus?: 'verified' | 'awaiting_sms_gateway' | 'unverified';
   emailVerificationMethod?: string;
   phoneVerificationMethod?: string;
   verifiedEmail: string;
   verifiedPhone: string;
   fullyVerified: boolean;
+  canEnterApp?: boolean;
   emailProviderConfigured: boolean;
   smsProviderConfigured: boolean;
   firebaseEmailAuthAvailable?: boolean;

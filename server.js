@@ -643,6 +643,9 @@ function isSmsProviderConfigured() {
 
 function getOtpStatus(profile, authUser) {
   const sandboxAllowed = process.env.ALLOW_SANDBOX_OTP === 'true';
+  const emailProviderConfigured = isEmailProviderConfigured();
+  const smsProviderConfigured = isSmsProviderConfigured();
+
   const firebaseEmailVerified = authUser?.email_verified === true;
   const emailOtpLiveVerified =
     profile?.emailOtpVerified === true &&
@@ -655,6 +658,13 @@ function getOtpStatus(profile, authUser) {
     profile?.phoneOtpVerified === true &&
       (profile?.phoneVerificationMethod === 'sms_otp' || sandboxAllowed)
   );
+  const normalizedSavedPhone = normalizePhone(profile?.verifiedPhone || profile?.phone || '');
+  const phoneSaved = Boolean(normalizedSavedPhone);
+  const phoneVerificationStatus = phoneOtpVerified
+    ? 'verified'
+    : phoneSaved
+    ? 'awaiting_sms_gateway'
+    : 'unverified';
 
   const emailVerificationMethod = firebaseEmailVerified
     ? 'firebase_email_link'
@@ -665,18 +675,27 @@ function getOtpStatus(profile, authUser) {
     ? profile?.phoneVerificationMethod || 'sms_otp'
     : '';
 
+  // Strict real SMS OTP whenever a live SMS gateway is configured;
+  // When no SMS gateway is attached yet, require real verified Email + saved valid +91 mobile (honestly marked awaiting_sms_gateway).
+  const canEnterApp =
+    emailOtpVerified &&
+    (smsProviderConfigured || sandboxAllowed ? phoneOtpVerified : phoneSaved);
+
   return {
     emailOtpVerified,
     phoneOtpVerified,
+    phoneSaved,
+    phoneVerificationStatus,
     emailVerificationMethod,
     phoneVerificationMethod,
     verifiedEmail: firebaseEmailVerified
       ? authUser.email || ''
       : profile?.verifiedEmail || authUser?.email || '',
-    verifiedPhone: profile?.verifiedPhone || profile?.phone || '',
+    verifiedPhone: normalizedSavedPhone || profile?.phone || '',
     fullyVerified: emailOtpVerified && phoneOtpVerified,
-    emailProviderConfigured: isEmailProviderConfigured(),
-    smsProviderConfigured: isSmsProviderConfigured(),
+    canEnterApp,
+    emailProviderConfigured,
+    smsProviderConfigured,
     firebaseEmailAuthAvailable: true,
     sandboxAllowed,
   };
@@ -684,9 +703,11 @@ function getOtpStatus(profile, authUser) {
 
 function requireOtpVerified(req, res, next) {
   const otp = getOtpStatus(req.profile, req.authUser);
-  if (!otp.fullyVerified) {
+  if (!otp.canEnterApp) {
     return res.status(403).json({
-      error: 'Please verify both your Email ID and Phone Number via OTP before using this feature.',
+      error: otp.smsProviderConfigured
+        ? 'Please verify both your Email ID and Phone Number via SMS OTP before using this feature.'
+        : 'Please verify your Email ID and save your valid +91 mobile number before using this feature.',
       code: 'OTP_REQUIRED',
       otpStatus: otp,
     });
@@ -827,6 +848,61 @@ app.post('/api/auth/email/sync-verification', requireAuth, async (req, res) => {
   } catch (err) {
     console.error('Email sync error:', err.message);
     res.status(500).json({ error: err.message || 'Could not sync email verification.' });
+  }
+});
+
+// Save real +91 mobile number honestly while awaiting live SMS gateway configuration
+app.post('/api/auth/phone/save', requireAuth, async (req, res) => {
+  try {
+    const normalized = normalizePhone(req.body.phone || req.body.target);
+    if (!normalized || !/^\+91\d{10}$/.test(normalized)) {
+      return res.status(400).json({ error: 'Enter a valid 10-digit Indian mobile number (e.g. 9876543210).' });
+    }
+    const uid = req.authUser.uid;
+    const ts = nowIso();
+    const profileRef = db.collection('userProfiles').doc(uid);
+    const pSnap = await profileRef.get();
+    const baseProfile = pSnap.exists
+      ? pSnap.data()
+      : {
+          uid,
+          email: String(req.authUser.email || '').toLowerCase(),
+          displayName: req.authUser.name || String(req.authUser.email || '').split('@')[0],
+          photoURL: req.authUser.picture || '',
+          collegeId: 'parul-university',
+          role: 'student',
+          collegeIdNumber: 'PENDING',
+          verificationStatus: 'pending',
+          savedAddresses: [],
+          wishlist: [],
+          favoriteVendors: [],
+          createdAt: ts,
+        };
+
+    // Changing phone number clears any prior OTP verification honestly
+    const patch = {
+      phone: normalized,
+      phoneOtpVerified: false,
+      phoneVerificationStatus: 'awaiting_sms_gateway',
+      phoneUpdatedAt: ts,
+      updatedAt: ts,
+    };
+    const updatedProfile = { ...baseProfile, ...patch };
+    await profileRef.set(updatedProfile, { merge: true });
+
+    await writeAudit({
+      collegeId: updatedProfile.collegeId || 'platform',
+      actor: { uid, email: req.authUser.email, role: updatedProfile.role || 'user' },
+      action: 'PHONE_SAVED_AWAITING_SMS',
+      resourceType: 'userProfile',
+      resourceId: uid,
+      details: `${normalized} saved (awaiting live SMS OTP gateway)`,
+    });
+
+    res.json({ ok: true, profile: updatedProfile, otpStatus: getOtpStatus(updatedProfile, req.authUser) });
+  } catch (err) {
+    console.error('Phone save error:', err.message);
+    res.status(500).json({ error: err.message || 'Could not save mobile number.' });
   }
 });
 
