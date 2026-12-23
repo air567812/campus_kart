@@ -235,13 +235,30 @@ export function VendorApp() {
   };
 
   const deleteProduct = async (p: Product) => {
+    if (!window.confirm(`Delete "${p.name}" from menu?`)) return;
     try {
       await apiRequest(`/api/vendor/products/${p.id}`, { method: 'DELETE' });
-      toast('Product removed', 'info');
+      toast('Product deleted', 'info');
       await loadDashboard();
       await refreshCatalog(p.collegeId);
     } catch (err: any) {
       toast('Delete failed', 'error', err?.message);
+    }
+  };
+
+  const handleDeleteShop = async (shop: Vendor) => {
+    if (!window.confirm(`Permanently delete shop "${shop.name}" and ALL its menu items?`)) return;
+    try {
+      await apiRequest(`/api/vendors/${encodeURIComponent(shop.id)}`, { method: 'DELETE' });
+      toast(`Deleted shop "${shop.name}"`, 'info');
+      const remaining = vendors.filter((v) => v.id !== shop.id);
+      setVendors(remaining);
+      const nextId = remaining[0]?.id || '';
+      setSelectedVendorId(nextId);
+      await loadDashboard(nextId || undefined);
+      await refreshCatalog(shop.collegeId);
+    } catch (err: any) {
+      toast('Could not delete shop', 'error', err?.message);
     }
   };
 
@@ -442,6 +459,9 @@ export function VendorApp() {
                 </Button>
                 <Button size="sm" variant="outline" className="!bg-white/10 !border-white/30 !text-white hover:!bg-white/20" onClick={() => setAddShopOpen(true)}>
                   <Store className="h-4 w-4" /> Add Shop
+                </Button>
+                <Button size="sm" variant="danger" onClick={() => handleDeleteShop(vendor)}>
+                  <Trash2 className="h-4 w-4" /> Delete Shop
                 </Button>
               </div>
             </Card>

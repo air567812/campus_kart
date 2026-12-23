@@ -3003,6 +3003,315 @@ app.put('/api/admin/tickets/:id', requireAuth, async (req, res) => {
 });
 
 // ==========================================
+// DELETE ENDPOINTS (TENANT & ROLE ISOLATED)
+// ==========================================
+async function batchDeleteRefs(refs) {
+  for (let i = 0; i < refs.length; i += 400) {
+    const batch = db.batch();
+    for (const ref of refs.slice(i, i + 400)) batch.delete(ref);
+    await batch.commit();
+  }
+}
+
+app.delete('/api/admin/colleges/:id', requireAuth, async (req, res) => {
+  if (!isSuperAdmin(req.profile)) {
+    return res.status(403).json({ error: 'Only Super Admin can delete a college tenant.' });
+  }
+  const collegeId = safeStr(req.params.id, 64);
+  const cRef = db.collection('colleges').doc(collegeId);
+  const cSnap = await cRef.get();
+  if (!cSnap.exists) return res.status(404).json({ error: 'College not found.' });
+
+  const [locSnap, cpnSnap, vendSnap, prodSnap] = await Promise.all([
+    db.collection('campusLocations').where('collegeId', '==', collegeId).get(),
+    db.collection('coupons').where('collegeId', '==', collegeId).get(),
+    db.collection('vendors').where('collegeId', '==', collegeId).get(),
+    db.collection('products').where('collegeId', '==', collegeId).get(),
+  ]);
+  const refs = [
+    cRef,
+    ...locSnap.docs.map((d) => d.ref),
+    ...cpnSnap.docs.map((d) => d.ref),
+    ...prodSnap.docs.map((d) => d.ref),
+    ...vendSnap.docs.map((d) => d.ref),
+    ...vendSnap.docs.map((d) => db.collection('vendorSecrets').doc(d.id)),
+  ];
+  await batchDeleteRefs(refs);
+  await writeAudit({
+    collegeId,
+    actor: { uid: req.authUser.uid, email: req.authUser.email, role: req.profile?.role || 'super_admin' },
+    action: 'COLLEGE_DELETED',
+    resourceType: 'college',
+    resourceId: collegeId,
+    details: `Deleted ${cSnap.data().name} (${locSnap.size} locations, ${vendSnap.size} vendors, ${prodSnap.size} products, ${cpnSnap.size} coupons)`,
+  });
+  res.json({ ok: true, deletedId: collegeId });
+});
+
+app.delete('/api/admin/users/:uid', requireAuth, async (req, res) => {
+  const targetUid = safeStr(req.params.uid, 128);
+  if (targetUid === req.authUser.uid) {
+    return res.status(400).json({ error: 'You cannot delete your own admin account from this panel.' });
+  }
+  const uRef = db.collection('userProfiles').doc(targetUid);
+  const uSnap = await uRef.get();
+  if (!uSnap.exists) return res.status(404).json({ error: 'User profile not found.' });
+  const u = uSnap.data();
+  if (String(u.email || '').toLowerCase() === SUPER_ADMIN_EMAIL) {
+    return res.status(403).json({ error: 'Cannot delete the primary Super Admin account.' });
+  }
+  if (!isCollegeAdminOf(req.profile, u.collegeId)) {
+    return res.status(403).json({ error: 'Cross-college user deletion denied.' });
+  }
+  const refs = [uRef, db.collection('riders').doc(targetUid)];
+  await batchDeleteRefs(refs);
+  await writeAudit({
+    collegeId: u.collegeId || 'platform',
+    actor: { uid: req.authUser.uid, email: req.authUser.email, role: req.profile?.role || 'admin' },
+    action: 'USER_DELETED',
+    resourceType: 'userProfile',
+    resourceId: targetUid,
+    details: `Deleted user ${u.email} (${u.role})`,
+  });
+  res.json({ ok: true, deletedId: targetUid });
+});
+
+app.delete('/api/me', requireAuth, async (req, res) => {
+  const uid = req.authUser.uid;
+  const emailLower = String(req.authUser.email || '').toLowerCase();
+  if (emailLower === SUPER_ADMIN_EMAIL) {
+    return res.status(403).json({ error: 'Primary Super Admin account cannot be self-deleted.' });
+  }
+  const notifSnap = await db.collection('notifications').where('recipientId', '==', uid).get();
+  const refs = [
+    db.collection('userProfiles').doc(uid),
+    db.collection('riders').doc(uid),
+    db.collection('otpChallenges').doc(`${uid}_email`),
+    db.collection('otpChallenges').doc(`${uid}_phone`),
+    ...notifSnap.docs.map((d) => d.ref),
+  ];
+  await batchDeleteRefs(refs);
+  await writeAudit({
+    collegeId: req.profile?.collegeId || 'platform',
+    actor: { uid, email: emailLower, role: req.profile?.role || 'user' },
+    action: 'ACCOUNT_DELETED',
+    resourceType: 'userProfile',
+    resourceId: uid,
+    details: 'User deleted their CampusKart profile data',
+  });
+  res.json({ ok: true });
+});
+
+app.delete('/api/me/addresses/:addressId', requireAuth, async (req, res) => {
+  const addressId = safeStr(req.params.addressId, 80);
+  const pRef = db.collection('userProfiles').doc(req.authUser.uid);
+  const pSnap = await pRef.get();
+  if (!pSnap.exists) return res.status(404).json({ error: 'Profile not found.' });
+  const current = Array.isArray(pSnap.data().savedAddresses) ? pSnap.data().savedAddresses : [];
+  const next = current.filter((a) => a.id !== addressId);
+  await pRef.update({ savedAddresses: next, updatedAt: nowIso() });
+  res.json({ ok: true, savedAddresses: next });
+});
+
+app.delete('/api/vendors/:id', requireAuth, async (req, res) => {
+  const vendorId = safeStr(req.params.id, 64);
+  const vRef = db.collection('vendors').doc(vendorId);
+  const vSnap = await vRef.get();
+  if (!vSnap.exists) return res.status(404).json({ error: 'Vendor not found.' });
+  const v = vSnap.data();
+  if (v.ownerId !== req.authUser.uid && !isCollegeAdminOf(req.profile, v.collegeId)) {
+    return res.status(403).json({ error: 'Not authorized to delete this shop.' });
+  }
+  const prodSnap = await db.collection('products').where('vendorId', '==', vendorId).get();
+  const refs = [
+    vRef,
+    db.collection('vendorSecrets').doc(vendorId),
+    ...prodSnap.docs.map((d) => d.ref),
+  ];
+  await batchDeleteRefs(refs);
+  await writeAudit({
+    collegeId: v.collegeId,
+    actor: { uid: req.authUser.uid, email: req.authUser.email, role: req.profile?.role || 'vendor' },
+    action: 'VENDOR_DELETED',
+    resourceType: 'vendor',
+    resourceId: vendorId,
+    details: `Deleted shop ${v.name} and ${prodSnap.size} products`,
+  });
+  res.json({ ok: true, deletedId: vendorId });
+});
+
+app.delete('/api/admin/riders/:id', requireAuth, async (req, res) => {
+  const riderId = safeStr(req.params.id, 128);
+  const rRef = db.collection('riders').doc(riderId);
+  const rSnap = await rRef.get();
+  if (!rSnap.exists) return res.status(404).json({ error: 'Rider not found.' });
+  const r = rSnap.data();
+  if (!isCollegeAdminOf(req.profile, r.collegeId)) {
+    return res.status(403).json({ error: 'Cross-college rider deletion denied.' });
+  }
+  await rRef.delete();
+  await writeAudit({
+    collegeId: r.collegeId,
+    actor: { uid: req.authUser.uid, email: req.authUser.email, role: req.profile?.role || 'admin' },
+    action: 'RIDER_DELETED',
+    resourceType: 'rider',
+    resourceId: riderId,
+    details: `Deleted delivery partner ${r.fullName}`,
+  });
+  res.json({ ok: true, deletedId: riderId });
+});
+
+app.delete('/api/orders/:id', requireAuth, async (req, res) => {
+  const orderId = safeStr(req.params.id, 64);
+  const oRef = db.collection('orders').doc(orderId);
+  const oSnap = await oRef.get();
+  if (!oSnap.exists) return res.status(404).json({ error: 'Order not found.' });
+  const o = oSnap.data();
+  const isAdmin = isCollegeAdminOf(req.profile, o.collegeId);
+  const isOwner = o.customerId === req.authUser.uid;
+  if (!isAdmin && !isOwner) {
+    return res.status(403).json({ error: 'Not authorized to delete this order.' });
+  }
+  if (!isAdmin && !['delivered', 'cancelled', 'rejected'].includes(o.status)) {
+    return res.status(400).json({ error: 'Cancel an active order before deleting it from history.' });
+  }
+  await batchDeleteRefs([oRef, db.collection('orderSecrets').doc(orderId)]);
+  await writeAudit({
+    collegeId: o.collegeId,
+    actor: { uid: req.authUser.uid, email: req.authUser.email, role: req.profile?.role || 'user' },
+    action: 'ORDER_DELETED',
+    resourceType: 'order',
+    resourceId: orderId,
+    details: `Deleted order ${o.orderNumber} (${o.status})`,
+  });
+  res.json({ ok: true, deletedId: orderId });
+});
+
+app.delete('/api/admin/locations/:id', requireAuth, async (req, res) => {
+  const locId = safeStr(req.params.id, 64);
+  const lRef = db.collection('campusLocations').doc(locId);
+  const lSnap = await lRef.get();
+  if (!lSnap.exists) return res.status(404).json({ error: 'Campus location not found.' });
+  const loc = lSnap.data();
+  if (!isCollegeAdminOf(req.profile, loc.collegeId)) {
+    return res.status(403).json({ error: 'Cross-college location deletion denied.' });
+  }
+  await lRef.delete();
+  await writeAudit({
+    collegeId: loc.collegeId,
+    actor: { uid: req.authUser.uid, email: req.authUser.email, role: req.profile?.role || 'admin' },
+    action: 'LOCATION_DELETED',
+    resourceType: 'campusLocation',
+    resourceId: locId,
+    details: `Deleted ${loc.name}`,
+  });
+  res.json({ ok: true, deletedId: locId });
+});
+
+app.delete('/api/admin/coupons/:id', requireAuth, async (req, res) => {
+  const cpnId = safeStr(req.params.id, 64);
+  const cRef = db.collection('coupons').doc(cpnId);
+  const cSnap = await cRef.get();
+  if (!cSnap.exists) return res.status(404).json({ error: 'Coupon not found.' });
+  const cpn = cSnap.data();
+  if (!isCollegeAdminOf(req.profile, cpn.collegeId)) {
+    return res.status(403).json({ error: 'Cross-college coupon deletion denied.' });
+  }
+  await cRef.delete();
+  await writeAudit({
+    collegeId: cpn.collegeId,
+    actor: { uid: req.authUser.uid, email: req.authUser.email, role: req.profile?.role || 'admin' },
+    action: 'COUPON_DELETED',
+    resourceType: 'coupon',
+    resourceId: cpnId,
+    details: `Deleted coupon ${cpn.code}`,
+  });
+  res.json({ ok: true, deletedId: cpnId });
+});
+
+app.delete('/api/payouts/:id', requireAuth, async (req, res) => {
+  const pid = safeStr(req.params.id, 64);
+  const pRef = db.collection('payouts').doc(pid);
+  const pSnap = await pRef.get();
+  if (!pSnap.exists) return res.status(404).json({ error: 'Payout not found.' });
+  const p = pSnap.data();
+  const isAdmin = isCollegeAdminOf(req.profile, p.collegeId);
+  const isOwner = p.partyId === req.authUser.uid;
+  if (!isAdmin && !isOwner) {
+    return res.status(403).json({ error: 'Not authorized to delete this payout request.' });
+  }
+  if (p.status === 'completed') {
+    return res.status(400).json({ error: 'Completed payouts are preserved for financial reconciliation.' });
+  }
+  if (!isAdmin && p.status !== 'requested') {
+    return res.status(400).json({ error: 'Only pending payout requests can be deleted by partners.' });
+  }
+  await pRef.delete();
+  await writeAudit({
+    collegeId: p.collegeId,
+    actor: { uid: req.authUser.uid, email: req.authUser.email, role: req.profile?.role || 'user' },
+    action: 'PAYOUT_DELETED',
+    resourceType: 'payout',
+    resourceId: pid,
+    details: `Deleted ${p.status} payout of ₹${p.amount}`,
+  });
+  res.json({ ok: true, deletedId: pid });
+});
+
+app.delete('/api/tickets/:id', requireAuth, async (req, res) => {
+  const tid = safeStr(req.params.id, 64);
+  const tRef = db.collection('supportTickets').doc(tid);
+  const tSnap = await tRef.get();
+  if (!tSnap.exists) return res.status(404).json({ error: 'Complaint not found.' });
+  const t = tSnap.data();
+  const isAdmin = isCollegeAdminOf(req.profile, t.collegeId);
+  const isOwner = t.ownerId === req.authUser.uid;
+  if (!isAdmin && !isOwner) {
+    return res.status(403).json({ error: 'Not authorized to delete this complaint.' });
+  }
+  await tRef.delete();
+  await writeAudit({
+    collegeId: t.collegeId,
+    actor: { uid: req.authUser.uid, email: req.authUser.email, role: req.profile?.role || 'user' },
+    action: 'TICKET_DELETED',
+    resourceType: 'supportTicket',
+    resourceId: tid,
+    details: `Deleted complaint "${t.subject}"`,
+  });
+  res.json({ ok: true, deletedId: tid });
+});
+
+app.delete('/api/notifications/:id', requireAuth, async (req, res) => {
+  const nid = safeStr(req.params.id, 64);
+  const nRef = db.collection('notifications').doc(nid);
+  const nSnap = await nRef.get();
+  if (!nSnap.exists) return res.status(404).json({ error: 'Notification not found.' });
+  if (nSnap.data().recipientId !== req.authUser.uid) {
+    return res.status(403).json({ error: 'Not authorized to delete this notification.' });
+  }
+  await nRef.delete();
+  res.json({ ok: true, deletedId: nid });
+});
+
+app.delete('/api/notifications', requireAuth, async (req, res) => {
+  const snap = await db.collection('notifications').where('recipientId', '==', req.authUser.uid).get();
+  await batchDeleteRefs(snap.docs.map((d) => d.ref));
+  res.json({ ok: true, count: snap.size });
+});
+
+app.delete('/api/admin/audit-logs/:id', requireAuth, async (req, res) => {
+  if (!isSuperAdmin(req.profile)) {
+    return res.status(403).json({ error: 'Only Super Admin can delete audit log entries.' });
+  }
+  const lid = safeStr(req.params.id, 64);
+  const lRef = db.collection('auditLogs').doc(lid);
+  const lSnap = await lRef.get();
+  if (!lSnap.exists) return res.status(404).json({ error: 'Audit log not found.' });
+  await lRef.delete();
+  res.json({ ok: true, deletedId: lid });
+});
+
+// ==========================================
 // INTERACTIVE API DOCUMENTATION (/api/docs)
 // ==========================================
 app.get('/api/openapi.json', (_req, res) => {

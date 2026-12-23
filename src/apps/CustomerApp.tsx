@@ -254,6 +254,36 @@ export function CustomerApp() {
     }
   };
 
+  const handleDeleteOrder = async (orderId: string, orderNumber: string) => {
+    if (!window.confirm(`Delete order #${orderNumber} from your history?`)) return;
+    try {
+      await apiRequest(`/api/orders/${encodeURIComponent(orderId)}`, { method: 'DELETE' });
+      setOrders((prev) => prev.filter((o) => o.id !== orderId));
+      toast(`Deleted order #${orderNumber}`, 'info');
+    } catch (err: any) {
+      toast('Could not delete order', 'error', err?.message);
+    }
+  };
+
+  const handleDeleteNotification = async (id: string) => {
+    try {
+      await apiRequest(`/api/notifications/${encodeURIComponent(id)}`, { method: 'DELETE' });
+      toast('Notification deleted', 'info');
+    } catch (err: any) {
+      toast('Could not delete notification', 'error', err?.message);
+    }
+  };
+
+  const handleClearAllNotifications = async () => {
+    if (!window.confirm('Clear all notifications?')) return;
+    try {
+      await apiRequest('/api/notifications', { method: 'DELETE' });
+      toast('All notifications cleared', 'info');
+    } catch (err: any) {
+      toast('Could not clear notifications', 'error', err?.message);
+    }
+  };
+
   const openCustomize = (p: Product) => {
     setCustomProduct(p);
     setSelVariant(p.variants?.[0]);
@@ -778,11 +808,18 @@ export function CustomerApp() {
                             </span>
                           )}
                         </div>
-                        {canCancel && (
-                          <Button size="sm" variant="outline" onClick={() => handleCancelOrder(ord.id)}>
-                            Cancel Order
-                          </Button>
-                        )}
+                        <div className="flex items-center gap-2">
+                          {canCancel && (
+                            <Button size="sm" variant="outline" onClick={() => handleCancelOrder(ord.id)}>
+                              Cancel Order
+                            </Button>
+                          )}
+                          {['delivered', 'cancelled', 'rejected'].includes(ord.status) && (
+                            <Button size="sm" variant="danger" onClick={() => handleDeleteOrder(ord.id, ord.orderNumber)}>
+                              <Trash2 className="h-3.5 w-3.5" /> Delete
+                            </Button>
+                          )}
+                        </div>
                       </div>
                     </Card>
                   );
@@ -801,17 +838,57 @@ export function CustomerApp() {
             ) : wishlistProducts.length === 0 && favoriteVendorList.length === 0 ? (
               <EmptyState icon={<Heart className="h-6 w-6" />} title="Nothing saved yet" desc="Tap the heart icon on any dish or campus shop to bookmark it." action={<Button onClick={() => setTab('explore')}>Explore Menu</Button>} />
             ) : (
-              <div className="grid sm:grid-cols-2 lg:grid-cols-3 gap-4">
-                {wishlistProducts.map((p) => (
-                  <Card key={p.id} className="p-3.5 flex items-center gap-3">
-                    <img src={p.imageUrl} alt={p.name} className="h-16 w-16 rounded-xl object-cover shrink-0" />
-                    <div className="flex-1 min-w-0">
-                      <div className="font-bold text-sm truncate">{p.name}</div>
-                      <div className="text-xs font-extrabold mt-0.5">{formatINR(safeUnitPrice(p, effectiveRole))}</div>
+              <div className="space-y-5">
+                {wishlistProducts.length > 0 && (
+                  <div className="grid sm:grid-cols-2 lg:grid-cols-3 gap-4">
+                    {wishlistProducts.map((p) => (
+                      <Card key={p.id} className="p-3.5 flex items-center gap-3">
+                        <img src={p.imageUrl} alt={p.name} className="h-16 w-16 rounded-xl object-cover shrink-0" />
+                        <div className="flex-1 min-w-0">
+                          <div className="font-bold text-sm truncate">{p.name}</div>
+                          <div className="text-xs font-extrabold mt-0.5">{formatINR(safeUnitPrice(p, effectiveRole))}</div>
+                        </div>
+                        <div className="flex items-center gap-1.5 shrink-0">
+                          <Button size="sm" onClick={() => addToCart(p)}>Add</Button>
+                          <button
+                            type="button"
+                            onClick={() => toggleWishlist(p.id, undefined)}
+                            className="p-1.5 rounded-lg text-slate-400 hover:text-rose-500 cursor-pointer"
+                            aria-label={`Remove ${p.name} from wishlist`}
+                            title="Remove from wishlist"
+                          >
+                            <Trash2 className="h-4 w-4" />
+                          </button>
+                        </div>
+                      </Card>
+                    ))}
+                  </div>
+                )}
+                {favoriteVendorList.length > 0 && (
+                  <div className="space-y-2.5">
+                    <h3 className="text-sm font-extrabold text-slate-700 dark:text-slate-200">Favorite Shops</h3>
+                    <div className="grid sm:grid-cols-2 lg:grid-cols-3 gap-4">
+                      {favoriteVendorList.map((v) => (
+                        <Card key={v.id} className="p-3.5 flex items-center gap-3">
+                          <img src={v.imageUrl} alt={v.name} className="h-14 w-14 rounded-xl object-cover shrink-0" />
+                          <div className="flex-1 min-w-0">
+                            <div className="font-bold text-sm truncate">{v.name}</div>
+                            <div className="text-xs text-slate-500 truncate">{v.category} · {v.zone}</div>
+                          </div>
+                          <button
+                            type="button"
+                            onClick={() => toggleWishlist(undefined, v.id)}
+                            className="p-1.5 rounded-lg text-slate-400 hover:text-rose-500 cursor-pointer"
+                            aria-label={`Remove ${v.name} from favorites`}
+                            title="Remove favorite shop"
+                          >
+                            <Trash2 className="h-4 w-4" />
+                          </button>
+                        </Card>
+                      ))}
                     </div>
-                    <Button size="sm" onClick={() => addToCart(p)}>Add</Button>
-                  </Card>
-                ))}
+                  </div>
+                )}
               </div>
             )}
           </div>
@@ -1034,8 +1111,11 @@ export function CustomerApp() {
       <Modal open={notifOpen} onClose={() => setNotifOpen(false)} title="In-App Notifications" subtitle="Real-time updates for your orders & verification status">
         <div className="space-y-2.5">
           {notifications.length > 0 && (
-            <div className="flex justify-end">
+            <div className="flex justify-end gap-2">
               <Button size="sm" variant="ghost" onClick={markAllRead}>Mark all read</Button>
+              <Button size="sm" variant="danger" onClick={handleClearAllNotifications}>
+                <Trash2 className="h-3.5 w-3.5" /> Clear all
+              </Button>
             </div>
           )}
           {notifications.length === 0 ? (
@@ -1045,7 +1125,18 @@ export function CustomerApp() {
               <div key={n.id} className={`rounded-2xl border p-3 text-xs ${n.isRead ? 'border-slate-200/70 dark:border-slate-800 opacity-75' : 'border-orange-300 bg-orange-50/70 dark:bg-orange-500/10'}`}>
                 <div className="flex items-center justify-between gap-2">
                   <span className="font-bold text-slate-900 dark:text-white">{n.title}</span>
-                  <span className="text-[10px] text-slate-400">{formatTimeAgo(n.createdAt)}</span>
+                  <div className="flex items-center gap-1.5 shrink-0">
+                    <span className="text-[10px] text-slate-400">{formatTimeAgo(n.createdAt)}</span>
+                    <button
+                      type="button"
+                      onClick={() => handleDeleteNotification(n.id)}
+                      className="p-0.5 rounded text-slate-400 hover:text-rose-500 cursor-pointer"
+                      aria-label="Delete notification"
+                      title="Delete notification"
+                    >
+                      <Trash2 className="h-3 w-3" />
+                    </button>
+                  </div>
                 </div>
                 <p className="text-slate-600 dark:text-slate-300 mt-0.5">{n.body}</p>
               </div>

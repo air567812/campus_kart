@@ -1,5 +1,5 @@
 import React, { useState } from 'react';
-import { MapPin, Building2, Home, Plus, Check } from 'lucide-react';
+import { MapPin, Building2, Home, Plus, Check, Trash2 } from 'lucide-react';
 import { Modal, Button } from './ui';
 import { useCampusKart } from '../lib/store';
 import { apiRequest } from '../lib/api';
@@ -21,6 +21,18 @@ export function CampusLocationPicker({ open, onClose }: { open: boolean; onClose
     locType === 'academic_building' ? l.type === 'academic_building' || l.type === 'department' : l.type === locType
   );
   const chosenLoc = filtered.find((l) => l.id === locId) || filtered[0] || locations[0];
+
+  const handleDeleteAddress = async (addr: DeliveryAddress) => {
+    if (!window.confirm(`Delete saved location "${addr.label} · ${addr.buildingName}"?`)) return;
+    try {
+      await apiRequest(`/api/me/addresses/${encodeURIComponent(addr.id)}`, { method: 'DELETE' });
+      if (selectedAddress?.id === addr.id) setSelectedAddress(null);
+      await refreshMe();
+      toast('Saved location deleted', 'info');
+    } catch (err: any) {
+      toast('Could not delete location', 'error', err?.message);
+    }
+  };
 
   const handleSave = async () => {
     if (!chosenLoc) return;
@@ -70,29 +82,43 @@ export function CampusLocationPicker({ open, onClose }: { open: boolean; onClose
               {profile.savedAddresses.map((addr) => {
                 const active = selectedAddress?.id === addr.id;
                 return (
-                  <button
+                  <div
                     key={addr.id}
-                    onClick={() => {
-                      setSelectedAddress(addr);
-                      onClose();
-                    }}
-                    className={`flex items-center justify-between rounded-2xl border p-3 text-left cursor-pointer ${
+                    className={`flex items-center justify-between gap-2 rounded-2xl border p-3 ${
                       active
                         ? 'border-orange-500 bg-orange-50 dark:bg-orange-500/10'
                         : 'border-slate-200 dark:border-slate-800 hover:bg-slate-50 dark:hover:bg-slate-800'
                     }`}
                   >
-                    <div className="flex items-start gap-2.5">
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setSelectedAddress(addr);
+                        onClose();
+                      }}
+                      className="flex-1 flex items-start gap-2.5 text-left cursor-pointer min-w-0"
+                    >
                       <MapPin className="h-4 w-4 text-orange-500 mt-0.5 shrink-0" />
-                      <div>
-                        <div className="text-xs font-bold text-slate-900 dark:text-white">{addr.label} · {addr.buildingName}</div>
-                        <div className="text-[11px] text-slate-500">
+                      <div className="min-w-0">
+                        <div className="text-xs font-bold text-slate-900 dark:text-white truncate">{addr.label} · {addr.buildingName}</div>
+                        <div className="text-[11px] text-slate-500 truncate">
                           {[addr.block, addr.floor, addr.roomOrDept].filter(Boolean).join(' • ')}
                         </div>
                       </div>
+                    </button>
+                    <div className="flex items-center gap-1.5 shrink-0">
+                      {active && <Check className="h-4 w-4 text-orange-600" />}
+                      <button
+                        type="button"
+                        onClick={() => handleDeleteAddress(addr)}
+                        className="p-1.5 rounded-lg text-slate-400 hover:text-rose-500 hover:bg-rose-50 dark:hover:bg-rose-500/10 cursor-pointer"
+                        aria-label={`Delete ${addr.label}`}
+                        title="Delete saved location"
+                      >
+                        <Trash2 className="h-3.5 w-3.5" />
+                      </button>
                     </div>
-                    {active && <Check className="h-4 w-4 text-orange-600" />}
-                  </button>
+                  </div>
                 );
               })}
             </div>

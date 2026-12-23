@@ -15,6 +15,7 @@ import {
   X,
   FileText,
   IndianRupee,
+  Trash2,
 } from 'lucide-react';
 import { apiRequest } from '../lib/api';
 import { signOutUser } from '../lib/firebase';
@@ -234,6 +235,18 @@ export function AdminPortal() {
     }
   };
 
+  const handleAdminDelete = async (endpoint: string, label: string) => {
+    if (!window.confirm(`Permanently delete ${label}? This cannot be undone.`)) return;
+    try {
+      await apiRequest(endpoint, { method: 'DELETE' });
+      toast(`Deleted ${label}`, 'info');
+      await loadOverview();
+      await refreshCatalog();
+    } catch (err: any) {
+      toast(`Could not delete ${label}`, 'error', err?.message);
+    }
+  };
+
   return (
     <div className="min-h-screen bg-slate-50 dark:bg-slate-950 pb-16 overflow-x-hidden">
       <header className="sticky top-0 z-40 border-b border-slate-200 dark:border-slate-800 bg-white/90 dark:bg-slate-950/90 backdrop-blur-md">
@@ -343,12 +356,13 @@ export function AdminPortal() {
                           <th className="py-2 pr-4">Vendor</th>
                           <th className="py-2 pr-4">Customer</th>
                           <th className="py-2 pr-4">Total</th>
-                          <th className="py-2">Status</th>
+                          <th className="py-2 pr-2">Status</th>
+                          <th className="py-2 text-right">Action</th>
                         </tr>
                       </thead>
                       <tbody className="divide-y divide-slate-100 dark:divide-slate-800">
                         {data.orders.length === 0 ? (
-                          <tr><td colSpan={6} className="py-6 text-center text-slate-400">No orders placed in this scope yet.</td></tr>
+                          <tr><td colSpan={7} className="py-6 text-center text-slate-400">No orders placed in this scope yet.</td></tr>
                         ) : (
                           data.orders.slice(0, 15).map((o) => (
                             <tr key={o.id}>
@@ -357,7 +371,18 @@ export function AdminPortal() {
                               <td className="py-2.5 pr-4">{o.vendorName}</td>
                               <td className="py-2.5 pr-4">{o.customerName}</td>
                               <td className="py-2.5 pr-4 font-bold">{formatINR(o.totalAmount)}</td>
-                              <td className="py-2.5"><StatusBadge status={o.status} /></td>
+                              <td className="py-2.5 pr-2"><StatusBadge status={o.status} /></td>
+                              <td className="py-2.5 text-right">
+                                <button
+                                  type="button"
+                                  onClick={() => handleAdminDelete(`/api/orders/${encodeURIComponent(o.id)}`, `order #${o.orderNumber}`)}
+                                  className="p-1.5 rounded-lg text-slate-400 hover:text-rose-500 hover:bg-rose-50 dark:hover:bg-rose-500/10 cursor-pointer"
+                                  aria-label={`Delete order ${o.orderNumber}`}
+                                  title="Delete order"
+                                >
+                                  <Trash2 className="h-3.5 w-3.5" />
+                                </button>
+                              </td>
                             </tr>
                           ))
                         )}
@@ -433,12 +458,15 @@ export function AdminPortal() {
                         )}
                       </div>
                       {data.scope === 'super_admin' && (
-                        <div className="grid grid-cols-2 gap-2">
+                        <div className="grid grid-cols-3 gap-1.5">
                           <Button size="sm" variant="secondary" onClick={() => { setFilterCollegeId(c.id); setTab('verifications'); }}>
-                            Open Admin
+                            Open
                           </Button>
                           <Button size="sm" variant="outline" onClick={() => handleToggleCollegeStatus(c)}>
                             {c.status === 'active' ? 'Suspend' : 'Activate'}
+                          </Button>
+                          <Button size="sm" variant="danger" onClick={() => handleAdminDelete(`/api/admin/colleges/${encodeURIComponent(c.id)}`, `college "${c.name}" and its catalog`)}>
+                            <Trash2 className="h-3.5 w-3.5" />
                           </Button>
                         </div>
                       )}
@@ -469,6 +497,17 @@ export function AdminPortal() {
                           {u.verificationStatus !== 'suspended' && u.role !== 'super_admin' && (
                             <Button size="sm" variant="danger" onClick={() => verifyUser(u.uid, 'suspended')}><X className="h-3.5 w-3.5" /></Button>
                           )}
+                          {u.uid !== authUser?.uid && u.role !== 'super_admin' && (
+                            <button
+                              type="button"
+                              onClick={() => handleAdminDelete(`/api/admin/users/${encodeURIComponent(u.uid)}`, `user "${u.email}"`)}
+                              className="p-1.5 rounded-lg text-slate-400 hover:text-rose-500 hover:bg-rose-50 dark:hover:bg-rose-500/10 cursor-pointer"
+                              aria-label={`Delete user ${u.email}`}
+                              title="Delete user"
+                            >
+                              <Trash2 className="h-3.5 w-3.5" />
+                            </button>
+                          )}
                         </div>
                       </div>
                     ))
@@ -491,9 +530,45 @@ export function AdminPortal() {
                         {v.verificationStatus !== 'suspended' && (
                           <Button size="sm" variant="danger" onClick={() => verifyVendor(v.id, 'suspended')}><X className="h-3.5 w-3.5" /></Button>
                         )}
+                        <button
+                          type="button"
+                          onClick={() => handleAdminDelete(`/api/vendors/${encodeURIComponent(v.id)}`, `vendor "${v.name}" and its products`)}
+                          className="p-1.5 rounded-lg text-slate-400 hover:text-rose-500 hover:bg-rose-50 dark:hover:bg-rose-500/10 cursor-pointer"
+                          aria-label={`Delete vendor ${v.name}`}
+                          title="Delete vendor"
+                        >
+                          <Trash2 className="h-3.5 w-3.5" />
+                        </button>
                       </div>
                     </div>
                   ))}
+                  {data.riders.length > 0 && (
+                    <>
+                      <div className="pt-3 border-t border-slate-100 dark:border-slate-800 flex items-center gap-2 font-extrabold">
+                        <Bike className="h-4 w-4 text-emerald-500" /> Delivery Partners
+                      </div>
+                      {data.riders.map((r) => (
+                        <div key={r.id} className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-slate-200 dark:border-slate-800 p-3 text-xs">
+                          <div>
+                            <div className="font-bold">{r.fullName}</div>
+                            <div className="text-slate-500">{r.collegeIdNumber} · {r.deliveryMode} · {r.collegeId}</div>
+                          </div>
+                          <div className="flex items-center gap-1.5">
+                            <StatusBadge status={r.verificationStatus} />
+                            <button
+                              type="button"
+                              onClick={() => handleAdminDelete(`/api/admin/riders/${encodeURIComponent(r.id)}`, `rider "${r.fullName}"`)}
+                              className="p-1.5 rounded-lg text-slate-400 hover:text-rose-500 hover:bg-rose-50 dark:hover:bg-rose-500/10 cursor-pointer"
+                              aria-label={`Delete rider ${r.fullName}`}
+                              title="Delete rider"
+                            >
+                              <Trash2 className="h-3.5 w-3.5" />
+                            </button>
+                          </div>
+                        </div>
+                      ))}
+                    </>
+                  )}
                 </Card>
               </div>
             )}
@@ -506,12 +581,23 @@ export function AdminPortal() {
                     <Button size="sm" onClick={() => setNewLocModal(true)}><Plus className="h-3.5 w-3.5" /> Add</Button>
                   </div>
                   {data.locations.map((l) => (
-                    <div key={l.id} className="rounded-xl bg-slate-50 dark:bg-slate-800/60 p-3 text-xs flex justify-between">
+                    <div key={l.id} className="rounded-xl bg-slate-50 dark:bg-slate-800/60 p-3 text-xs flex justify-between items-center gap-2">
                       <div>
                         <div className="font-bold">{l.name}</div>
                         <div className="text-slate-500">{l.type} · {l.zone} · Blocks: {l.blocks.join(', ')}</div>
                       </div>
-                      <span className="font-mono text-[10px] text-slate-400">{l.collegeId}</span>
+                      <div className="flex items-center gap-2 shrink-0">
+                        <span className="font-mono text-[10px] text-slate-400">{l.collegeId}</span>
+                        <button
+                          type="button"
+                          onClick={() => handleAdminDelete(`/api/admin/locations/${encodeURIComponent(l.id)}`, `location "${l.name}"`)}
+                          className="p-1.5 rounded-lg text-slate-400 hover:text-rose-500 hover:bg-rose-50 dark:hover:bg-rose-500/10 cursor-pointer"
+                          aria-label={`Delete ${l.name}`}
+                          title="Delete location"
+                        >
+                          <Trash2 className="h-3.5 w-3.5" />
+                        </button>
+                      </div>
                     </div>
                   ))}
                 </Card>
@@ -522,12 +608,23 @@ export function AdminPortal() {
                     <Button size="sm" variant="emerald" onClick={() => setNewCpnModal(true)}><Plus className="h-3.5 w-3.5" /> Create</Button>
                   </div>
                   {data.coupons.map((c) => (
-                    <div key={c.id} className="rounded-xl bg-slate-50 dark:bg-slate-800/60 p-3 text-xs flex justify-between items-center">
+                    <div key={c.id} className="rounded-xl bg-slate-50 dark:bg-slate-800/60 p-3 text-xs flex justify-between items-center gap-2">
                       <div>
                         <div className="font-mono font-extrabold text-orange-600">{c.code} <span className="text-slate-500 font-sans font-normal">({c.audience})</span></div>
                         <div className="text-slate-500">{c.title} · Min {formatINR(c.minOrder)}</div>
                       </div>
-                      <span className="font-bold">{c.discountType === 'percent' ? `${c.discountValue}%` : formatINR(c.discountValue)}</span>
+                      <div className="flex items-center gap-2 shrink-0">
+                        <span className="font-bold">{c.discountType === 'percent' ? `${c.discountValue}%` : formatINR(c.discountValue)}</span>
+                        <button
+                          type="button"
+                          onClick={() => handleAdminDelete(`/api/admin/coupons/${encodeURIComponent(c.id)}`, `coupon "${c.code}"`)}
+                          className="p-1.5 rounded-lg text-slate-400 hover:text-rose-500 hover:bg-rose-50 dark:hover:bg-rose-500/10 cursor-pointer"
+                          aria-label={`Delete coupon ${c.code}`}
+                          title="Delete coupon"
+                        >
+                          <Trash2 className="h-3.5 w-3.5" />
+                        </button>
+                      </div>
                     </div>
                   ))}
                 </Card>
@@ -549,7 +646,18 @@ export function AdminPortal() {
                       <div className="flex items-center gap-2">
                         <StatusBadge status={p.status} />
                         {p.status !== 'completed' && (
-                          <Button size="sm" variant="emerald" onClick={() => setPayModal(p)}>Process</Button>
+                          <>
+                            <Button size="sm" variant="emerald" onClick={() => setPayModal(p)}>Process</Button>
+                            <button
+                              type="button"
+                              onClick={() => handleAdminDelete(`/api/payouts/${encodeURIComponent(p.id)}`, `payout of ${formatINR(p.amount)}`)}
+                              className="p-1.5 rounded-lg text-slate-400 hover:text-rose-500 hover:bg-rose-50 dark:hover:bg-rose-500/10 cursor-pointer"
+                              aria-label="Delete payout"
+                              title="Delete payout"
+                            >
+                              <Trash2 className="h-3.5 w-3.5" />
+                            </button>
+                          </>
                         )}
                       </div>
                     </div>
@@ -600,9 +708,18 @@ export function AdminPortal() {
                       <div key={t.id} className="rounded-xl border border-slate-200 dark:border-slate-800 p-3 text-xs space-y-2">
                         <div className="flex flex-wrap items-center justify-between gap-2">
                           <span className="font-bold">{t.subject}</span>
-                          <div className="flex flex-wrap gap-1">
+                          <div className="flex flex-wrap items-center gap-1">
                             <StatusBadge status={t.priority} />
                             <StatusBadge status={t.status} />
+                            <button
+                              type="button"
+                              onClick={() => handleAdminDelete(`/api/tickets/${encodeURIComponent(t.id)}`, `complaint "${t.subject}"`)}
+                              className="p-1 rounded-lg text-slate-400 hover:text-rose-500 hover:bg-rose-50 dark:hover:bg-rose-500/10 cursor-pointer"
+                              aria-label="Delete complaint"
+                              title="Delete complaint"
+                            >
+                              <Trash2 className="h-3.5 w-3.5" />
+                            </button>
                           </div>
                         </div>
                         <div className="flex flex-wrap items-center gap-1.5 text-[11px] text-slate-500">
@@ -657,9 +774,22 @@ export function AdminPortal() {
                   ) : (
                     data.auditLogs.map((a) => (
                       <div key={a.id} className="rounded-xl bg-slate-50 dark:bg-slate-800/60 p-2.5 text-[11px]">
-                        <div className="flex justify-between font-bold">
-                          <span className="font-mono">{a.action}</span>
-                          <span className="text-slate-400">{formatTimeAgo(a.createdAt)}</span>
+                        <div className="flex justify-between items-center font-bold gap-2">
+                          <span className="font-mono truncate">{a.action}</span>
+                          <div className="flex items-center gap-1.5 shrink-0">
+                            <span className="text-slate-400">{formatTimeAgo(a.createdAt)}</span>
+                            {data.scope === 'super_admin' && (
+                              <button
+                                type="button"
+                                onClick={() => handleAdminDelete(`/api/admin/audit-logs/${encodeURIComponent(a.id)}`, `audit log ${a.action}`)}
+                                className="p-0.5 text-slate-400 hover:text-rose-500 cursor-pointer"
+                                aria-label="Delete audit log"
+                                title="Delete audit log"
+                              >
+                                <Trash2 className="h-3 w-3" />
+                              </button>
+                            )}
+                          </div>
                         </div>
                         <div className="text-slate-500">{a.actorEmail} ({a.collegeId}) · {a.details}</div>
                       </div>

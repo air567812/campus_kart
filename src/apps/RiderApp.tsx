@@ -14,6 +14,7 @@ import {
   AlertTriangle,
   KeyRound,
   PhoneCall,
+  Trash2,
 } from 'lucide-react';
 import { apiRequest } from '../lib/api';
 import { formatINR, formatTimeAgo } from '../lib/format';
@@ -130,6 +131,17 @@ export function RiderApp() {
       await loadDashboard();
     } catch (err: any) {
       toast('Payout request failed', 'error', err?.message);
+    }
+  };
+
+  const handleDeletePayout = async (p: PayoutRecord) => {
+    if (!window.confirm(`Delete payout request of ${formatINR(p.amount)}?`)) return;
+    try {
+      await apiRequest(`/api/payouts/${encodeURIComponent(p.id)}`, { method: 'DELETE' });
+      toast('Payout request deleted', 'info');
+      await loadDashboard();
+    } catch (err: any) {
+      toast('Could not delete payout request', 'error', err?.message);
     }
   };
 
@@ -427,6 +439,17 @@ export function RiderApp() {
                           <div className="flex items-center gap-2">
                             <span className="font-extrabold">{formatINR(p.amount)}</span>
                             <StatusBadge status={p.status} />
+                            {p.status === 'requested' && (
+                              <button
+                                type="button"
+                                onClick={() => handleDeletePayout(p)}
+                                className="p-1 rounded-lg text-slate-400 hover:text-rose-500 cursor-pointer"
+                                aria-label="Delete payout request"
+                                title="Delete payout request"
+                              >
+                                <Trash2 className="h-3.5 w-3.5" />
+                              </button>
+                            )}
                           </div>
                         </div>
                       ))}

@@ -7,6 +7,7 @@ import {
   RefreshCw,
   Send,
   ShieldAlert,
+  Trash2,
 } from 'lucide-react';
 import { apiRequest } from '../lib/api';
 import { formatTimeAgo } from '../lib/format';
@@ -117,6 +118,17 @@ export function ComplaintsPanel({ roleLabel, orders = [] }: ComplaintsPanelProps
       toast('Could not submit complaint', 'error', err?.message);
     } finally {
       setSubmitting(false);
+    }
+  };
+
+  const handleDeleteTicket = async (ticket: SupportTicket) => {
+    if (!window.confirm(`Delete complaint "${ticket.subject}"?`)) return;
+    try {
+      await apiRequest(`/api/tickets/${encodeURIComponent(ticket.id)}`, { method: 'DELETE' });
+      toast('Complaint deleted', 'info');
+      await loadTickets();
+    } catch (err: any) {
+      toast('Could not delete complaint', 'error', err?.message);
     }
   };
 
@@ -308,9 +320,20 @@ export function ComplaintsPanel({ roleLabel, orders = [] }: ComplaintsPanelProps
                       </span>
                     )}
                   </div>
-                  <span className="text-[11px] text-slate-500 dark:text-slate-400">
-                    {formatTimeAgo(t.createdAt)}
-                  </span>
+                  <div className="flex items-center gap-2">
+                    <span className="text-[11px] text-slate-500 dark:text-slate-400">
+                      {formatTimeAgo(t.createdAt)}
+                    </span>
+                    <button
+                      type="button"
+                      onClick={() => handleDeleteTicket(t)}
+                      className="p-1 rounded-lg text-slate-400 hover:text-rose-600 hover:bg-rose-50 dark:hover:bg-rose-950/40 cursor-pointer"
+                      aria-label={`Delete complaint ${t.subject}`}
+                      title="Delete complaint"
+                    >
+                      <Trash2 className="w-3.5 h-3.5" />
+                    </button>
+                  </div>
                 </div>
 
                 <h4 className="mt-2.5 text-sm font-bold text-slate-900 dark:text-white">
