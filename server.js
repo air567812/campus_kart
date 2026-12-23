@@ -1,0 +1,2611 @@
+import fs from 'node:fs';
+import path from 'node:path';
+import crypto from 'node:crypto';
+import { fileURLToPath } from 'node:url';
+import express from 'express';
+import cors from 'cors';
+import helmet from 'helmet';
+import compression from 'compression';
+import { initializeApp, applicationDefault, getApps } from 'firebase-admin/app';
+import { getAuth } from 'firebase-admin/auth';
+import { getFirestore, FieldValue } from 'firebase-admin/firestore';
+import {
+  SEED_COLLEGES,
+  SEED_LOCATIONS,
+  SEED_VENDORS,
+  SEED_PRODUCTS,
+  SEED_COUPONS,
+  SEED_PLATFORM_CONFIG,
+} from './server-seed.js';
+
+const __filename = fileURLToPath(import.meta.url);
+const __dirname = path.dirname(__filename);
+
+const configPath = path.join(__dirname, 'firebase-applet-config.json');
+const firebaseConfig = JSON.parse(fs.readFileSync(configPath, 'utf8'));
+const DATABASE_ID = firebaseConfig.firestoreDatabaseId || 'campuskart-db';
+const PROJECT_ID = firebaseConfig.projectId;
+const SUPER_ADMIN_EMAIL = (process.env.SUPER_ADMIN_EMAIL || 'arykothari@gmail.com').toLowerCase();
+
+if (!getApps().length) {
+  initializeApp({
+    projectId: PROJECT_ID,
+    credential: applicationDefault(),
+  });
+}
+
+const adminAuth = getAuth();
+const db = getFirestore(DATABASE_ID);
+
+const app = express();
+const PORT = Number(process.env.PORT || 8080);
+const HOST = process.env.K_SERVICE ? '0.0.0.0' : '127.0.0.1';
+
+app.set('trust proxy', 1);
+app.use(compression());
+app.use(
+  helmet({
+    contentSecurityPolicy: false,
+    crossOriginOpenerPolicy: { policy: 'same-origin-allow-popups' },
+    crossOriginEmbedderPolicy: false,
+  })
+);
+app.use(
+  cors({
+    origin: (origin, cb) => {
+      if (!origin) return cb(null, true);
+      if (
+        origin.includes('localhost') ||
+        origin.endsWith('.run.app') ||
+        origin.endsWith('.cloud.run')
+      ) {
+        return cb(null, true);
+      }
+      return cb(null, false);
+    },
+    credentials: true,
+  })
+);
+app.use(express.json({ limit: '5mb' }));
+
+// Simple sliding-window rate limiter
+const rateBuckets = new Map();
+function rateLimit(maxReqs = 120, windowMs = 60_000) {
+  return (req, res, next) => {
+    const key = `${req.ip}:${req.path.split('/').slice(0, 4).join('/')}`;
+    const now = Date.now();
+    const bucket = rateBuckets.get(key) || [];
+    const fresh = bucket.filter((t) => now - t < windowMs);
+    if (fresh.length >= maxReqs) {
+      return res.status(429).json({ error: 'Too many requests. Please slow down.', code: 'RATE_LIMITED' });
+    }
+    fresh.push(now);
+    rateBuckets.set(key, fresh);
+    next();
+  };
+}
+app.use('/api', rateLimit(200, 60_000));
+
+// Real-time SSE hub (supplementing Firestore onSnapshot)
+const sseClients = new Map(); // uid -> Set<res>
+function pushSse(uid, event, payload) {
+  const set = sseClients.get(uid);
+  if (!set) return;
+  const msg = `event: ${event}\ndata: ${JSON.stringify(payload)}\n\n`;
+  for (const res of set) {
+    try {
+      res.write(msg);
+    } catch {
+      set.delete(res);
+    }
+  }
+}
+
+// Utilities
+const nowIso = () => new Date().toISOString();
+const genId = (prefix) => `${prefix}-${crypto.randomBytes(5).toString('hex')}`;
+const genOtp = () => String(crypto.randomInt(1000, 9999));
+const maskPhone = (phone = '') => {
+  const clean = String(phone).replace(/\D/g, '');
+  if (clean.length < 4) return '******XXXX';
+  return `${'*'.repeat(Math.max(4, clean.length - 4))}${clean.slice(-4)}`;
+};
+const safeStr = (v, max = 200) => String(v ?? '').trim().slice(0, max);
+const safeNum = (v, min = 0, max = 1_000_000, fallback = 0) => {
+  const n = Number(v);
+  if (!Number.isFinite(n)) return fallback;
+  return Math.min(max, Math.max(min, n));
+};
+const safeBool = (v, fallback = false) => (typeof v === 'boolean' ? v : fallback);
+const sanitizeSlug = (s) =>
+  String(s || '')
+    .toLowerCase()
+    .replace(/[^a-z0-9]+/g, '-')
+    .replace(/^-|-$/g, '')
+    .slice(0, 50);
+
+async function writeAudit({ collegeId, actor, action, resourceType, resourceId, details }) {
+  try {
+    const id = genId('aud');
+    await db.collection('auditLogs').doc(id).set({
+      id,
+      collegeId: collegeId || 'platform',
+      actorUid: actor?.uid || 'system',
+      actorEmail: actor?.email || 'system',
+      actorRole: actor?.role || 'system',
+      action: safeStr(action, 80),
+      resourceType: safeStr(resourceType, 40),
+      resourceId: safeStr(resourceId, 100),
+      details: safeStr(details, 400),
+      createdAt: nowIso(),
+    });
+  } catch (err) {
+    console.error('Audit log error:', err.message);
+  }
+}
+
+async function notifyUser({ collegeId, recipientId, role, orderId, title, body, type = 'order' }) {
+  if (!recipientId || String(recipientId).startsWith('seed-')) return;
+  const id = genId('ntf');
+  const doc = {
+    id,
+    collegeId: collegeId || 'platform',
+    recipientId,
+    role: role || 'user',
+    orderId: orderId || '',
+    title: safeStr(title, 140),
+    body: safeStr(body, 400),
+    type,
+    isRead: false,
+    createdAt: nowIso(),
+  };
+  await db.collection('notifications').doc(id).set(doc);
+  pushSse(recipientId, 'notification', doc);
+}
+
+async function recordLedger({ collegeId, orderId, partyId, partyType, entryType, amount, status = 'posted', note = '' }) {
+  const id = genId('ldg');
+  await db.collection('ledgerEntries').doc(id).set({
+    id,
+    collegeId,
+    orderId: orderId || '',
+    partyId: partyId || 'platform',
+    partyType,
+    entryType,
+    amount: Math.round(Number(amount) * 100) / 100,
+    status,
+    note: safeStr(note, 240),
+    createdAt: nowIso(),
+  });
+}
+
+// Seed initial catalog once
+let seedPromise = null;
+async function ensureSeeded() {
+  if (seedPromise) return seedPromise;
+  seedPromise = (async () => {
+    const snap = await db.collection('colleges').limit(1).get();
+    if (snap.empty) {
+      console.log('Seeding CampusKart multi-college catalog into Firestore...');
+      const batch = db.batch();
+      const ts = nowIso();
+      for (const c of SEED_COLLEGES) {
+        batch.set(db.collection('colleges').doc(c.id), { ...c, createdAt: ts, updatedAt: ts });
+      }
+      for (const l of SEED_LOCATIONS) {
+        batch.set(db.collection('campusLocations').doc(l.id), l);
+      }
+      for (const v of SEED_VENDORS) {
+        batch.set(db.collection('vendors').doc(v.id), { ...v, createdAt: ts, updatedAt: ts });
+      }
+      for (const p of SEED_PRODUCTS) {
+        batch.set(db.collection('products').doc(p.id), { ...p, createdAt: ts, updatedAt: ts });
+      }
+      for (const cpn of SEED_COUPONS) {
+        batch.set(db.collection('coupons').doc(cpn.id), cpn);
+      }
+      batch.set(db.collection('platformConfig').doc('global'), { ...SEED_PLATFORM_CONFIG, updatedAt: ts });
+      await batch.commit();
+      console.log('Seed complete: 3 colleges, 13 locations, 11 vendors, 17 products, 6 coupons.');
+    }
+    // Backfill default College Admin email on existing colleges idempotently
+    const cols = await db.collection('colleges').get();
+    const fixBatch = db.batch();
+    let fixCount = 0;
+    for (const d of cols.docs) {
+      const list = Array.isArray(d.data().adminEmails) ? d.data().adminEmails : [];
+      if (!list.includes(SUPER_ADMIN_EMAIL)) {
+        fixBatch.update(d.ref, { adminEmails: [...list, SUPER_ADMIN_EMAIL], updatedAt: nowIso() });
+        fixCount += 1;
+      }
+    }
+    if (fixCount > 0) await fixBatch.commit();
+  })().catch((err) => {
+    seedPromise = null;
+    console.error('Seed error:', err);
+  });
+  return seedPromise;
+}
+
+// Authentication middleware — verifies Firebase ID token signature!
+async function requireAuth(req, res, next) {
+  try {
+    const header = req.headers.authorization || '';
+    const token = header.startsWith('Bearer ') ? header.slice(7).trim() : '';
+    if (!token) {
+      return res.status(401).json({ error: 'Sign in required. Please authenticate with Google.', code: 'UNAUTHENTICATED' });
+    }
+    const decoded = await adminAuth.verifyIdToken(token);
+    req.authUser = decoded;
+    const profileSnap = await db.collection('userProfiles').doc(decoded.uid).get();
+    let profile = profileSnap.exists ? profileSnap.data() : null;
+    const emailLower = (decoded.email || '').toLowerCase();
+
+    // Bootstrap designated Super Admin account safely (also grants full College Admin access across every college)
+    if (emailLower && decoded.email_verified === true && emailLower === SUPER_ADMIN_EMAIL && (!profile || profile.role !== 'super_admin')) {
+      profile = {
+        uid: decoded.uid,
+        email: emailLower,
+        displayName: decoded.name || profile?.displayName || 'CampusKart Super & College Admin',
+        photoURL: decoded.picture || profile?.photoURL || '',
+        collegeId: profile?.collegeId || 'parul-university',
+        role: 'super_admin',
+        collegeIdNumber: profile?.collegeIdNumber || 'CK-ADMIN-001',
+        department: profile?.department || 'Administration',
+        phone: profile?.phone || '+91-9800000001',
+        verificationStatus: 'verified',
+        savedAddresses: profile?.savedAddresses || [],
+        wishlist: profile?.wishlist || [],
+        favoriteVendors: profile?.favoriteVendors || [],
+        createdAt: profile?.createdAt || nowIso(),
+        updatedAt: nowIso(),
+      };
+      await db.collection('userProfiles').doc(decoded.uid).set(profile, { merge: true });
+    } else if (emailLower && decoded.email_verified === true && (!profile || !['super_admin', 'college_admin'].includes(profile.role))) {
+      // Check if this verified email was assigned as a College Admin for any college
+      const adminColSnap = await db.collection('colleges').where('adminEmails', 'array-contains', emailLower).limit(1).get();
+      if (!adminColSnap.empty) {
+        const assignedCollege = adminColSnap.docs[0].data();
+        profile = {
+          uid: decoded.uid,
+          email: emailLower,
+          displayName: decoded.name || profile?.displayName || 'College Admin',
+          photoURL: decoded.picture || profile?.photoURL || '',
+          collegeId: assignedCollege.id,
+          role: 'college_admin',
+          collegeIdNumber: profile?.collegeIdNumber || `CA-${assignedCollege.shortName.slice(0, 6).toUpperCase()}`,
+          department: profile?.department || 'College Administration',
+          phone: profile?.phone || '',
+          verificationStatus: 'verified',
+          savedAddresses: profile?.savedAddresses || [],
+          wishlist: profile?.wishlist || [],
+          favoriteVendors: profile?.favoriteVendors || [],
+          createdAt: profile?.createdAt || nowIso(),
+          updatedAt: nowIso(),
+        };
+        await db.collection('userProfiles').doc(decoded.uid).set(profile, { merge: true });
+      }
+    }
+
+    req.profile = profile;
+    next();
+  } catch (err) {
+    console.error('Auth verification failed:', err.message);
+    return res.status(401).json({ error: 'Invalid or expired authentication token.', code: 'INVALID_TOKEN' });
+  }
+}
+
+function isSuperAdmin(profile) {
+  return profile?.role === 'super_admin' && profile?.verificationStatus !== 'suspended';
+}
+function isCollegeAdminOf(profile, collegeId) {
+  return (
+    isSuperAdmin(profile) ||
+    (profile?.role === 'college_admin' &&
+      profile?.verificationStatus === 'verified' &&
+      profile?.collegeId === collegeId)
+  );
+}
+function assertTenant(profile, collegeId) {
+  if (!profile) return false;
+  if (isSuperAdmin(profile)) return true;
+  return Boolean(collegeId && profile.collegeId === collegeId);
+}
+
+// Compute unit price respecting faculty/student role and product discount
+function computeUnitPrice(product, role) {
+  const base =
+    role === 'faculty' && Number(product.facultyPrice) > 0
+      ? Number(product.facultyPrice)
+      : Number(product.price);
+  const disc = Number(product.discountPct) > 0 ? Number(product.discountPct) : 0;
+  return Math.max(1, Math.round(base * (1 - disc / 100)));
+}
+
+// Server-side order quote calculation
+async function buildOrderQuote({ college, profile, vendor, rawItems, couponCode }) {
+  if (!Array.isArray(rawItems) || rawItems.length === 0) {
+    throw new Error('Cart is empty.');
+  }
+  const role = profile?.role === 'faculty' ? 'faculty' : 'student';
+  const items = [];
+  let subtotal = 0;
+
+  for (const raw of rawItems.slice(0, 40)) {
+    const qty = Math.floor(safeNum(raw.qty, 1, 25, 1));
+    const pSnap = await db.collection('products').doc(safeStr(raw.productId, 64)).get();
+    if (!pSnap.exists) throw new Error(`Product ${raw.productId} not found.`);
+    const product = pSnap.data();
+    if (product.collegeId !== college.id || product.vendorId !== vendor.id) {
+      throw new Error('All items must belong to the same vendor and college.');
+    }
+    if (!product.inStock) {
+      throw new Error(`"${product.name}" is currently out of stock.`);
+    }
+
+    let unit = computeUnitPrice(product, role);
+    let variantLabel = '';
+    if (raw.variantLabel && Array.isArray(product.variants)) {
+      const v = product.variants.find((x) => x.label === raw.variantLabel);
+      if (v) {
+        unit += Number(v.priceDelta || 0);
+        variantLabel = v.label;
+      }
+    }
+    const addOnLabels = [];
+    if (Array.isArray(raw.addOnLabels) && Array.isArray(product.addOns)) {
+      for (const label of raw.addOnLabels.slice(0, 8)) {
+        const ao = product.addOns.find((x) => x.label === label);
+        if (ao) {
+          unit += Number(ao.price || 0);
+          addOnLabels.push(ao.label);
+        }
+      }
+    }
+    unit = Math.max(1, Math.round(unit));
+    const lineTotal = unit * qty;
+    subtotal += lineTotal;
+    items.push({
+      productId: product.id,
+      name: product.name,
+      qty,
+      unitPrice: unit,
+      variantLabel,
+      addOnLabels,
+      lineTotal,
+      instructions: safeStr(raw.instructions, 200),
+    });
+  }
+
+  let discountAmount = 0;
+  let appliedCoupon = '';
+  const cleanCoupon = safeStr(couponCode, 40).toUpperCase();
+  if (cleanCoupon) {
+    const cSnap = await db
+      .collection('coupons')
+      .where('collegeId', '==', college.id)
+      .where('code', '==', cleanCoupon)
+      .where('isActive', '==', true)
+      .limit(1)
+      .get();
+    if (cSnap.empty) {
+      throw new Error(`Coupon "${cleanCoupon}" is invalid or expired for ${college.shortName}.`);
+    }
+    const cpn = cSnap.docs[0].data();
+    if (cpn.audience !== 'all' && cpn.audience !== role) {
+      throw new Error(`Coupon "${cleanCoupon}" is only valid for ${cpn.audience} accounts.`);
+    }
+    if (subtotal < Number(cpn.minOrder || 0)) {
+      throw new Error(`Minimum order of ₹${cpn.minOrder} required for ${cleanCoupon}.`);
+    }
+    if (cpn.discountType === 'percent') {
+      discountAmount = Math.min(
+        Number(cpn.maxDiscount || 999),
+        Math.round((subtotal * Number(cpn.discountValue || 0)) / 100)
+      );
+    } else {
+      discountAmount = Math.min(subtotal, Number(cpn.discountValue || 0));
+    }
+    appliedCoupon = cleanCoupon;
+  } else {
+    // Auto role privilege discount if college configured it
+    const pct = role === 'faculty' ? Number(college.facultyDiscountPct || 0) : Number(college.studentDiscountPct || 0);
+    if (pct > 0) {
+      discountAmount = Math.min(60, Math.round((subtotal * pct) / 100));
+    }
+  }
+
+  const deliveryFee =
+    role === 'faculty' && college.facultyFreeDelivery ? 0 : Number(college.deliveryFeeBase ?? 20);
+  const serviceFee = Number(college.serviceFeeFlat ?? 5);
+  const totalAmount = Math.max(1, Math.round(subtotal - discountAmount + deliveryFee + serviceFee));
+
+  const commissionRatePct = Number(vendor.commissionRatePct ?? college.commissionRatePct ?? 12);
+  const commissionAmount = Math.round(((subtotal - discountAmount) * commissionRatePct) / 100);
+  const vendorNetAmount = Math.max(0, Math.round(subtotal - discountAmount - commissionAmount));
+  const riderFeeAmount = Math.max(15, Number(college.deliveryFeeBase ?? 20));
+  const platformRevenueAmount = Math.max(0, commissionAmount + serviceFee);
+
+  return {
+    items,
+    subtotal,
+    discountAmount,
+    couponCode: appliedCoupon,
+    deliveryFee,
+    serviceFee,
+    totalAmount,
+    commissionRatePct,
+    commissionAmount,
+    vendorNetAmount,
+    riderFeeAmount,
+    platformRevenueAmount,
+    estimatedMins: Math.max(12, Number(vendor.avgPrepTimeMins || 15) + 10),
+  };
+}
+
+// Intelligent Rider Dispatch Engine
+async function runDispatchEngine(order) {
+  const ridersSnap = await db
+    .collection('riders')
+    .where('collegeId', '==', order.collegeId)
+    .where('verificationStatus', '==', 'verified')
+    .where('isOnline', '==', true)
+    .get();
+
+  const existingReqs = await db
+    .collection('dispatchRequests')
+    .where('orderId', '==', order.id)
+    .where('status', '==', 'pending')
+    .get();
+  const alreadyNotified = new Set(existingReqs.docs.map((d) => d.data().riderId));
+
+  const eligible = [];
+  const now = Date.now();
+  for (const doc of ridersSnap.docs) {
+    const r = doc.data();
+    if (r.isPaused) continue;
+    if (alreadyNotified.has(r.id)) continue;
+    const active = Number(r.activeOrderCount || 0);
+    const maxCap = Number(r.maxCapacity || 2);
+    if (active >= maxCap) continue;
+
+    // Auto availability timeout check (default 180 min)
+    if (r.lastHeartbeatAt) {
+      const idleMin = (now - new Date(r.lastHeartbeatAt).getTime()) / 60_000;
+      if (idleMin > Number(r.autoTimeoutMinutes || 180)) continue;
+    }
+
+    // Scoring: zone proximity + low active orders + fairness (fewer today deliveries) + rating
+    const sameZone = r.currentZone && order.vendorZone && r.currentZone === order.vendorZone;
+    const distanceKm = sameZone ? 0.6 : 1.8;
+    const loadScore = (maxCap - active) * 25;
+    const proximityScore = sameZone ? 40 : 18;
+    const fairnessScore = Math.max(0, 20 - Number(r.completedDeliveries || 0) % 20);
+    const ratingScore = Number(r.rating || 4.8) * 4;
+    const score = Math.round(proximityScore + loadScore + fairnessScore + ratingScore);
+
+    eligible.push({ rider: r, distanceKm, score });
+  }
+
+  eligible.sort((a, b) => b.score - a.score);
+  const topCandidates = eligible.slice(0, 5);
+  const expiresAt = new Date(now + 120_000).toISOString();
+  const notifiedIds = [];
+
+  for (const c of topCandidates) {
+    const reqId = genId('dsp');
+    const batchBonus = Number(c.rider.activeOrderCount || 0) > 0 ? 10 : 0;
+    const payload = {
+      id: reqId,
+      collegeId: order.collegeId,
+      orderId: order.id,
+      orderNumber: order.orderNumber,
+      riderId: c.rider.id,
+      vendorId: order.vendorId,
+      vendorName: order.vendorName,
+      vendorZone: order.vendorZone || 'Central Campus',
+      dropSummary: `${order.deliveryAddress?.buildingName || 'Campus'}${order.deliveryAddress?.block ? ', ' + order.deliveryAddress.block : ''}`,
+      estimatedDistanceKm: c.distanceKm,
+      payoutAmount: Number(order.riderFeeAmount || 20) + batchBonus,
+      score: c.score,
+      status: 'pending',
+      expiresAt,
+      createdAt: nowIso(),
+    };
+    await db.collection('dispatchRequests').doc(reqId).set(payload);
+    notifiedIds.push(c.rider.id);
+    await notifyUser({
+      collegeId: order.collegeId,
+      recipientId: c.rider.id,
+      role: 'delivery_partner',
+      orderId: order.id,
+      title: `New Delivery Request · ₹${payload.payoutAmount}`,
+      body: `${order.vendorName} → ${payload.dropSummary} (${c.distanceKm} km)`,
+      type: 'dispatch',
+    });
+  }
+
+  await db.collection('orders').doc(order.id).update({
+    dispatchCandidates: FieldValue.arrayUnion(...notifiedIds),
+    updatedAt: nowIso(),
+  });
+  return { notifiedCount: notifiedIds.length, riderIds: notifiedIds };
+}
+
+// ==========================================
+// PUBLIC & HEALTH ROUTES
+// ==========================================
+app.get('/api/health', async (_req, res) => {
+  await ensureSeeded();
+  res.json({
+    ok: true,
+    service: 'campuskart-api',
+    projectId: PROJECT_ID,
+    databaseId: DATABASE_ID,
+    timestamp: nowIso(),
+    paymentMode: 'sandbox',
+    pushConfigured: false,
+  });
+});
+
+app.get('/api/platform-config', async (_req, res) => {
+  await ensureSeeded();
+  const snap = await db.collection('platformConfig').doc('global').get();
+  res.json(snap.exists ? snap.data() : SEED_PLATFORM_CONFIG);
+});
+
+app.get('/api/colleges', async (req, res) => {
+  await ensureSeeded();
+  const q = safeStr(req.query.q, 80).toLowerCase();
+  const includeAll = req.query.all === 'true';
+  const snap = await db.collection('colleges').get();
+  let colleges = snap.docs.map((d) => d.data());
+  if (!includeAll) {
+    colleges = colleges.filter((c) => c.status === 'active');
+  }
+  if (q) {
+    colleges = colleges.filter(
+      (c) =>
+        c.name.toLowerCase().includes(q) ||
+        c.city.toLowerCase().includes(q) ||
+        c.slug.toLowerCase().includes(q) ||
+        (c.emailDomains || []).some((dom) => dom.toLowerCase().includes(q))
+    );
+  }
+  res.json({ colleges });
+});
+
+app.get('/api/colleges/:id/bootstrap', async (req, res) => {
+  await ensureSeeded();
+  const collegeId = safeStr(req.params.id, 64);
+  const cSnap = await db.collection('colleges').doc(collegeId).get();
+  if (!cSnap.exists) return res.status(404).json({ error: 'College not found.' });
+  const college = cSnap.data();
+
+  const [locSnap, vendSnap, prodSnap, cpnSnap] = await Promise.all([
+    db.collection('campusLocations').where('collegeId', '==', collegeId).get(),
+    db.collection('vendors').where('collegeId', '==', collegeId).where('verificationStatus', '==', 'approved').get(),
+    db.collection('products').where('collegeId', '==', collegeId).get(),
+    db.collection('coupons').where('collegeId', '==', collegeId).where('isActive', '==', true).get(),
+  ]);
+
+  res.json({
+    college,
+    locations: locSnap.docs.map((d) => d.data()).filter((l) => l.isActive !== false),
+    vendors: vendSnap.docs.map((d) => d.data()),
+    products: prodSnap.docs.map((d) => d.data()),
+    coupons: cpnSnap.docs.map((d) => d.data()),
+  });
+});
+
+// ==========================================
+// AUTHENTICATED USER & ONBOARDING ROUTES
+// ==========================================
+app.get('/api/events', async (req, res) => {
+  // Authenticated SSE stream via token query param (EventSource cannot set custom headers)
+  try {
+    const token = safeStr(req.query.token, 4096);
+    if (!token) return res.status(401).end();
+    const decoded = await adminAuth.verifyIdToken(token);
+    res.setHeader('Content-Type', 'text/event-stream');
+    res.setHeader('Cache-Control', 'no-cache');
+    res.setHeader('Connection', 'keep-alive');
+    res.flushHeaders?.();
+    if (!sseClients.has(decoded.uid)) sseClients.set(decoded.uid, new Set());
+    sseClients.get(decoded.uid).add(res);
+    res.write(`event: connected\ndata: ${JSON.stringify({ uid: decoded.uid, ts: nowIso() })}\n\n`);
+    const ping = setInterval(() => res.write(': ping\n\n'), 25_000);
+    req.on('close', () => {
+      clearInterval(ping);
+      sseClients.get(decoded.uid)?.delete(res);
+    });
+  } catch {
+    res.status(401).end();
+  }
+});
+
+app.get('/api/me', requireAuth, async (req, res) => {
+  const uid = req.authUser.uid;
+  const [riderSnap, vendorsSnap, notifSnap] = await Promise.all([
+    db.collection('riders').doc(uid).get(),
+    db.collection('vendors').where('ownerId', '==', uid).get(),
+    db.collection('notifications').where('recipientId', '==', uid).where('isRead', '==', false).get(),
+  ]);
+  res.json({
+    authUser: {
+      uid,
+      email: req.authUser.email,
+      name: req.authUser.name,
+      picture: req.authUser.picture,
+    },
+    profile: req.profile,
+    rider: riderSnap.exists ? riderSnap.data() : null,
+    vendors: vendorsSnap.docs.map((d) => d.data()),
+    unreadNotifications: notifSnap.size,
+  });
+});
+
+app.post('/api/auth/onboard', requireAuth, async (req, res) => {
+  await ensureSeeded();
+  const uid = req.authUser.uid;
+  const email = (req.authUser.email || '').toLowerCase();
+  const collegeId = safeStr(req.body.collegeId, 64);
+  const requestedRole = safeStr(req.body.role, 30);
+  const allowedSelfRoles = ['student', 'faculty', 'delivery_partner', 'vendor'];
+  if (!allowedSelfRoles.includes(requestedRole)) {
+    return res.status(400).json({ error: 'Invalid role selected.' });
+  }
+
+  // Prevent privilege downgrade of existing super_admin or verified college_admin
+  if (req.profile && ['super_admin', 'college_admin'].includes(req.profile.role)) {
+    return res.json({ profile: req.profile, note: 'Admin role preserved.' });
+  }
+
+  const cSnap = await db.collection('colleges').doc(collegeId).get();
+  if (!cSnap.exists) return res.status(404).json({ error: 'Selected college not found.' });
+  const college = cSnap.data();
+
+  const collegeIdNumber = safeStr(req.body.collegeIdNumber, 60).toUpperCase();
+  const phone = safeStr(req.body.phone, 20);
+  const department = safeStr(req.body.department, 100);
+  const emergencyContact = safeStr(req.body.emergencyContact, 60);
+  const deliveryMode = safeStr(req.body.deliveryMode || 'bicycle', 24);
+  const fullName = safeStr(req.body.displayName || req.authUser.name || email.split('@')[0], 120);
+
+  if (['student', 'faculty', 'delivery_partner'].includes(requestedRole)) {
+    if (!collegeIdNumber || collegeIdNumber.length < 4) {
+      return res.status(400).json({
+        error: `Please enter a valid ${requestedRole === 'faculty' ? 'Faculty / Employee ID' : 'College ID / Enrollment Number'} (e.g. ${requestedRole === 'faculty' ? college.facultyIdExample : college.idExample}).`,
+      });
+    }
+    const regexStr = requestedRole === 'faculty' ? college.facultyIdFormatRegex : college.idFormatRegex;
+    if (regexStr) {
+      try {
+        const re = new RegExp(regexStr, 'i');
+        if (!re.test(collegeIdNumber)) {
+          return res.status(400).json({
+            error: `ID "${collegeIdNumber}" does not match ${college.shortName}'s required format (example: ${requestedRole === 'faculty' ? college.facultyIdExample : college.idExample}).`,
+          });
+        }
+      } catch {
+        // Ignore malformed admin regex safely
+      }
+    }
+  }
+
+  // Check institutional email domain match (informational flag — never bypasses admin approval!)
+  const emailDomain = email.split('@')[1] || '';
+  const domainMatches = (college.emailDomains || []).some(
+    (d) => emailDomain === d.toLowerCase() || emailDomain.endsWith(`.${d.toLowerCase()}`)
+  );
+
+  // Never self-verify arbitrary users!
+  const verificationStatus = 'pending';
+  const profile = {
+    uid,
+    email,
+    displayName: fullName,
+    photoURL: req.authUser.picture || req.profile?.photoURL || '',
+    collegeId,
+    role: requestedRole,
+    collegeIdNumber: collegeIdNumber || 'PENDING',
+    department,
+    phone,
+    emergencyContact,
+    deliveryMode,
+    domainMatched: domainMatches,
+    verificationStatus,
+    savedAddresses: req.profile?.savedAddresses || [],
+    wishlist: req.profile?.wishlist || [],
+    favoriteVendors: req.profile?.favoriteVendors || [],
+    createdAt: req.profile?.createdAt || nowIso(),
+    updatedAt: nowIso(),
+  };
+
+  await db.collection('userProfiles').doc(uid).set(profile, { merge: true });
+
+  if (requestedRole === 'delivery_partner') {
+    await db.collection('riders').doc(uid).set(
+      {
+        id: uid,
+        collegeId,
+        fullName,
+        collegeIdNumber,
+        phone,
+        photoURL: profile.photoURL,
+        deliveryMode: ['bicycle', 'ev_scooter', 'walk', 'bike'].includes(deliveryMode) ? deliveryMode : 'bicycle',
+        emergencyContact,
+        verificationStatus: 'pending',
+        isOnline: false,
+        isPaused: false,
+        autoTimeoutMinutes: 180,
+        currentZone: college.deliveryZones?.[0] || 'Central Campus',
+        activeOrderCount: 0,
+        maxCapacity: 2,
+        completedDeliveries: 0,
+        todayEarnings: 0,
+        weeklyEarnings: 0,
+        monthlyEarnings: 0,
+        pendingPayout: 0,
+        totalEarnings: 0,
+        rating: 5.0,
+        acceptanceRate: 100,
+        updatedAt: nowIso(),
+      },
+      { merge: true }
+    );
+  }
+
+  await writeAudit({
+    collegeId,
+    actor: { uid, email, role: requestedRole },
+    action: 'USER_ONBOARD_SUBMITTED',
+    resourceType: 'userProfile',
+    resourceId: uid,
+    details: `Submitted ${requestedRole} ID ${collegeIdNumber} (domainMatched=${domainMatches})`,
+  });
+
+  res.status(201).json({
+    profile,
+    domainMatched: domainMatches,
+    message: 'Account submitted for college administrator verification.',
+  });
+});
+
+app.put('/api/me/addresses', requireAuth, async (req, res) => {
+  if (!req.profile) return res.status(400).json({ error: 'Complete onboarding first.' });
+  const raw = Array.isArray(req.body.savedAddresses) ? req.body.savedAddresses.slice(0, 10) : [];
+  const savedAddresses = raw.map((a) => ({
+    id: safeStr(a.id || genId('addr'), 40),
+    label: safeStr(a.label || 'Campus Point', 40),
+    locationType: ['hostel', 'academic_building', 'pickup_point'].includes(a.locationType)
+      ? a.locationType
+      : 'hostel',
+    buildingName: safeStr(a.buildingName, 120),
+    block: safeStr(a.block, 60),
+    roomOrDept: safeStr(a.roomOrDept, 60),
+    floor: safeStr(a.floor, 30),
+    dropPoint: safeStr(a.dropPoint, 100),
+    zone: safeStr(a.zone, 60),
+    instructions: safeStr(a.instructions, 200),
+  }));
+  await db.collection('userProfiles').doc(req.authUser.uid).update({
+    savedAddresses,
+    updatedAt: nowIso(),
+  });
+  res.json({ savedAddresses });
+});
+
+app.put('/api/me/wishlist', requireAuth, async (req, res) => {
+  if (!req.profile) return res.status(400).json({ error: 'Complete onboarding first.' });
+  const productId = safeStr(req.body.productId, 64);
+  const vendorId = safeStr(req.body.vendorId, 64);
+  const wishlist = new Set(req.profile.wishlist || []);
+  const favoriteVendors = new Set(req.profile.favoriteVendors || []);
+  if (productId) {
+    wishlist.has(productId) ? wishlist.delete(productId) : wishlist.add(productId);
+  }
+  if (vendorId) {
+    favoriteVendors.has(vendorId) ? favoriteVendors.delete(vendorId) : favoriteVendors.add(vendorId);
+  }
+  const nextWishlist = [...wishlist].slice(0, 100);
+  const nextFavs = [...favoriteVendors].slice(0, 50);
+  await db.collection('userProfiles').doc(req.authUser.uid).update({
+    wishlist: nextWishlist,
+    favoriteVendors: nextFavs,
+    updatedAt: nowIso(),
+  });
+  res.json({ wishlist: nextWishlist, favoriteVendors: nextFavs });
+});
+
+// ==========================================
+// ORDERING & SANDBOX PAYMENTS
+// ==========================================
+app.post('/api/orders/quote', requireAuth, async (req, res) => {
+  try {
+    const collegeId = req.profile?.collegeId || safeStr(req.body.collegeId, 64);
+    if (!assertTenant(req.profile, collegeId)) {
+      return res.status(403).json({ error: 'Cross-college access denied.', code: 'TENANT_VIOLATION' });
+    }
+    const vendorId = safeStr(req.body.vendorId, 64);
+    const [cSnap, vSnap] = await Promise.all([
+      db.collection('colleges').doc(collegeId).get(),
+      db.collection('vendors').doc(vendorId).get(),
+    ]);
+    if (!cSnap.exists) return res.status(404).json({ error: 'College not found.' });
+    if (!vSnap.exists) return res.status(404).json({ error: 'Vendor not found.' });
+    if (vSnap.data().collegeId !== collegeId) {
+      return res.status(403).json({ error: 'Vendor does not belong to your college.', code: 'TENANT_VIOLATION' });
+    }
+    const quote = await buildOrderQuote({
+      college: cSnap.data(),
+      profile: req.profile,
+      vendor: vSnap.data(),
+      rawItems: req.body.items,
+      couponCode: req.body.couponCode,
+    });
+    res.json(quote);
+  } catch (err) {
+    res.status(400).json({ error: err.message });
+  }
+});
+
+app.post('/api/orders', requireAuth, async (req, res) => {
+  try {
+    if (!req.profile) return res.status(400).json({ error: 'Please complete your campus profile first.' });
+    if (req.profile.verificationStatus === 'suspended') {
+      return res.status(403).json({ error: 'Your account is suspended. Contact your college administrator.' });
+    }
+    if (!['student', 'faculty', 'super_admin', 'college_admin'].includes(req.profile.role)) {
+      return res.status(403).json({ error: 'Switch to a Student or Faculty profile to place orders.' });
+    }
+
+    // Never trust frontend collegeId — enforce profile's tenant!
+    const collegeId = isSuperAdmin(req.profile) && req.body.collegeId
+      ? safeStr(req.body.collegeId, 64)
+      : req.profile.collegeId;
+
+    const idempotencyKey = safeStr(req.body.idempotencyKey, 100);
+    if (idempotencyKey) {
+      const dup = await db
+        .collection('orders')
+        .where('customerId', '==', req.authUser.uid)
+        .where('idempotencyKey', '==', idempotencyKey)
+        .limit(1)
+        .get();
+      if (!dup.empty) {
+        return res.json({ order: dup.docs[0].data(), duplicatePrevented: true });
+      }
+    }
+
+    const vendorId = safeStr(req.body.vendorId, 64);
+    const [cSnap, vSnap] = await Promise.all([
+      db.collection('colleges').doc(collegeId).get(),
+      db.collection('vendors').doc(vendorId).get(),
+    ]);
+    if (!cSnap.exists || cSnap.data().status !== 'active') {
+      return res.status(400).json({ error: 'This college campus is currently inactive.' });
+    }
+    if (!vSnap.exists || vSnap.data().collegeId !== collegeId) {
+      return res.status(403).json({ error: 'Cross-college vendor order denied.', code: 'TENANT_VIOLATION' });
+    }
+    const college = cSnap.data();
+    const vendor = vSnap.data();
+    if (vendor.verificationStatus !== 'approved' || !vendor.isOpen) {
+      return res.status(400).json({ error: 'This vendor is currently closed or unavailable.' });
+    }
+
+    const paymentMethod = safeStr(req.body.paymentMethod, 30);
+    if (!['upi_sandbox', 'cod', 'gateway_sandbox'].includes(paymentMethod)) {
+      return res.status(400).json({ error: 'Invalid payment method.' });
+    }
+    if (paymentMethod === 'cod' && !college.codEnabled) {
+      return res.status(400).json({ error: `Cash on Delivery is disabled by ${college.shortName}.` });
+    }
+
+    const quote = await buildOrderQuote({
+      college,
+      profile: req.profile,
+      vendor,
+      rawItems: req.body.items,
+      couponCode: req.body.couponCode,
+    });
+
+    if (quote.subtotal < Number(vendor.minOrderAmount || 0)) {
+      return res.status(400).json({ error: `Minimum order amount for ${vendor.name} is ₹${vendor.minOrderAmount}.` });
+    }
+
+    const simulatePaymentFail = req.body.simulatePaymentFail === true;
+    if (simulatePaymentFail && paymentMethod !== 'cod') {
+      return res.status(402).json({
+        error: 'Payment sandbox declined transaction (simulated failure). No order was placed.',
+        code: 'PAYMENT_FAILED_SANDBOX',
+      });
+    }
+
+    const deliveryAddress = req.body.deliveryAddress || {};
+    if (!safeStr(deliveryAddress.buildingName, 120)) {
+      return res.status(400).json({ error: 'Please select a campus hostel, building, or drop point.' });
+    }
+
+    const orderId = genId('ord');
+    const orderNumber = `CK${Math.floor(100000 + crypto.randomInt(899999))}`;
+    const pickupOtp = genOtp();
+    const deliveryOtp = genOtp();
+    const ts = nowIso();
+    const paymentStatus = paymentMethod === 'cod' ? 'paid_cod' : 'authorized_sandbox';
+    const paymentRef =
+      paymentMethod === 'cod'
+        ? `COD-${orderNumber}`
+        : `SBX-${crypto.randomBytes(4).toString('hex').toUpperCase()}`;
+
+    const orderDoc = {
+      id: orderId,
+      orderNumber,
+      collegeId,
+      customerId: req.authUser.uid,
+      customerName: req.profile.displayName,
+      customerRole: req.profile.role,
+      customerPhoneMasked: maskPhone(req.profile.phone || '9876543210'),
+      vendorId: vendor.id,
+      vendorOwnerId: vendor.ownerId,
+      vendorName: vendor.name,
+      vendorZone: vendor.zone || 'Central Campus',
+      riderId: '',
+      riderName: '',
+      riderPhoneMasked: '',
+      deliveryMode: '',
+      items: quote.items,
+      deliveryAddress: {
+        id: safeStr(deliveryAddress.id || 'selected', 40),
+        label: safeStr(deliveryAddress.label || 'Campus Delivery', 40),
+        locationType: safeStr(deliveryAddress.locationType || 'hostel', 30),
+        buildingName: safeStr(deliveryAddress.buildingName, 120),
+        block: safeStr(deliveryAddress.block, 60),
+        roomOrDept: safeStr(deliveryAddress.roomOrDept, 60),
+        floor: safeStr(deliveryAddress.floor, 30),
+        dropPoint: safeStr(deliveryAddress.dropPoint, 100),
+        zone: safeStr(deliveryAddress.zone || vendor.zone, 60),
+        instructions: safeStr(deliveryAddress.instructions, 200),
+      },
+      ...quote,
+      paymentMethod,
+      paymentStatus,
+      paymentRef,
+      status: 'placed',
+      statusHistory: [
+        {
+          status: 'placed',
+          at: ts,
+          byRole: req.profile.role,
+          note: paymentMethod === 'cod' ? 'Order placed (Cash on Delivery)' : `Order placed (${paymentRef} sandbox)`,
+        },
+      ],
+      idempotencyKey,
+      deliveryOtpForCustomer: deliveryOtp,
+      dispatchCandidates: [],
+      createdAt: ts,
+      updatedAt: ts,
+    };
+
+    const batch = db.batch();
+    batch.set(db.collection('orders').doc(orderId), orderDoc);
+    batch.set(db.collection('orderSecrets').doc(orderId), {
+      orderId,
+      collegeId,
+      pickupOtp,
+      deliveryOtp,
+      customerPhone: req.profile.phone || '',
+      vendorPhone: vendor.phone || '',
+      paymentRef,
+      paymentMode: 'sandbox',
+      createdAt: ts,
+    });
+    await batch.commit();
+
+    // Update coupon count if used
+    if (quote.couponCode) {
+      const cSnap = await db
+        .collection('coupons')
+        .where('collegeId', '==', collegeId)
+        .where('code', '==', quote.couponCode)
+        .limit(1)
+        .get();
+      if (!cSnap.empty) {
+        await cSnap.docs[0].ref.update({ usedCount: FieldValue.increment(1) });
+      }
+    }
+
+    await recordLedger({
+      collegeId,
+      orderId,
+      partyId: req.authUser.uid,
+      partyType: 'customer',
+      entryType: 'order_payment',
+      amount: quote.totalAmount,
+      status: paymentStatus,
+      note: `Order ${orderNumber} via ${paymentMethod}`,
+    });
+    await notifyUser({
+      collegeId,
+      recipientId: req.authUser.uid,
+      role: req.profile.role,
+      orderId,
+      title: `Order ${orderNumber} Placed`,
+      body: `Waiting for ${vendor.name} to accept. Share delivery OTP ${deliveryOtp} only at handover.`,
+    });
+    await notifyUser({
+      collegeId,
+      recipientId: vendor.ownerId,
+      role: 'vendor',
+      orderId,
+      title: `New Incoming Order ${orderNumber}`,
+      body: `${quote.items.length} item(s) · ₹${quote.totalAmount} · Pickup OTP ready`,
+    });
+    await writeAudit({
+      collegeId,
+      actor: { uid: req.authUser.uid, email: req.authUser.email, role: req.profile.role },
+      action: 'ORDER_PLACED',
+      resourceType: 'order',
+      resourceId: orderId,
+      details: `${orderNumber} ₹${quote.totalAmount} at ${vendor.name}`,
+    });
+
+    res.status(201).json({ order: orderDoc });
+  } catch (err) {
+    res.status(400).json({ error: err.message });
+  }
+});
+
+// Helper to redact OTPs strictly per caller role!
+function sanitizeOrderForCaller(order, profile) {
+  const out = { ...order };
+  const admin = isCollegeAdminOf(profile, order.collegeId);
+  const isCust = order.customerId === profile?.uid;
+  const isVend = order.vendorOwnerId === profile?.uid;
+  if (!isVend && !admin) delete out.pickupOtpForVendor;
+  if (!isCust && !admin) delete out.deliveryOtpForCustomer;
+  return out;
+}
+
+app.get('/api/orders', requireAuth, async (req, res) => {
+  const uid = req.authUser.uid;
+  const role = req.profile?.role;
+  const scope = safeStr(req.query.scope, 20);
+  let snap;
+
+  if (scope === 'admin' && isSuperAdmin(req.profile)) {
+    const cid = safeStr(req.query.collegeId, 64);
+    snap = cid
+      ? await db.collection('orders').where('collegeId', '==', cid).get()
+      : await db.collection('orders').get();
+  } else if (scope === 'admin' && role === 'college_admin' && req.profile.verificationStatus === 'verified') {
+    snap = await db.collection('orders').where('collegeId', '==', req.profile.collegeId).get();
+  } else if (scope === 'vendor') {
+    snap = await db.collection('orders').where('vendorOwnerId', '==', uid).get();
+  } else if (scope === 'rider') {
+    snap = await db.collection('orders').where('riderId', '==', uid).get();
+  } else {
+    snap = await db.collection('orders').where('customerId', '==', uid).get();
+  }
+
+  const orders = snap.docs
+    .map((d) => sanitizeOrderForCaller(d.data(), req.profile))
+    .sort((a, b) => (b.createdAt || '').localeCompare(a.createdAt || ''))
+    .slice(0, 100);
+  res.json({ orders });
+});
+
+app.get('/api/orders/:id', requireAuth, async (req, res) => {
+  const snap = await db.collection('orders').doc(safeStr(req.params.id, 64)).get();
+  if (!snap.exists) return res.status(404).json({ error: 'Order not found.' });
+  const order = snap.data();
+  const uid = req.authUser.uid;
+  const allowed =
+    order.customerId === uid ||
+    order.vendorOwnerId === uid ||
+    order.riderId === uid ||
+    isCollegeAdminOf(req.profile, order.collegeId);
+  if (!allowed) {
+    return res.status(403).json({ error: 'Access denied to this order.', code: 'TENANT_VIOLATION' });
+  }
+  const out = sanitizeOrderForCaller(order, req.profile);
+  if (order.vendorOwnerId === uid || isCollegeAdminOf(req.profile, order.collegeId)) {
+    const sec = await db.collection('orderSecrets').doc(order.id).get();
+    if (sec.exists) out.pickupOtpForVendor = sec.data().pickupOtp;
+  }
+  res.json({ order: out });
+});
+
+app.post('/api/orders/:id/cancel', requireAuth, async (req, res) => {
+  const id = safeStr(req.params.id, 64);
+  const snap = await db.collection('orders').doc(id).get();
+  if (!snap.exists) return res.status(404).json({ error: 'Order not found.' });
+  const order = snap.data();
+  const uid = req.authUser.uid;
+  const isCust = order.customerId === uid;
+  const isAdmin = isCollegeAdminOf(req.profile, order.collegeId);
+  if (!isCust && !isAdmin) {
+    return res.status(403).json({ error: 'Not authorized to cancel this order.' });
+  }
+  if (['picked_up', 'out_for_delivery', 'delivered', 'cancelled', 'rejected'].includes(order.status)) {
+    return res.status(400).json({ error: `Cannot cancel order in "${order.status}" state.` });
+  }
+  const reason = safeStr(req.body.reason || 'Cancelled by customer', 240);
+  const ts = nowIso();
+  const nextPayStatus = order.paymentStatus === 'authorized_sandbox' ? 'refunded' : order.paymentStatus;
+  await db.collection('orders').doc(id).update({
+    status: 'cancelled',
+    cancelReason: reason,
+    paymentStatus: nextPayStatus,
+    statusHistory: FieldValue.arrayUnion({ status: 'cancelled', at: ts, byRole: req.profile.role, note: reason }),
+    updatedAt: ts,
+  });
+
+  // Cancel any pending dispatch requests
+  const dspSnap = await db.collection('dispatchRequests').where('orderId', '==', id).where('status', '==', 'pending').get();
+  for (const d of dspSnap.docs) {
+    await d.ref.update({ status: 'cancelled' });
+  }
+  if (order.riderId) {
+    await db.collection('riders').doc(order.riderId).update({ activeOrderCount: FieldValue.increment(-1) }).catch(() => {});
+  }
+  if (nextPayStatus === 'refunded') {
+    await recordLedger({
+      collegeId: order.collegeId,
+      orderId: id,
+      partyId: order.customerId,
+      partyType: 'customer',
+      entryType: 'refund',
+      amount: order.totalAmount,
+      status: 'refunded_sandbox',
+      note: `Refund for cancelled ${order.orderNumber}: ${reason}`,
+    });
+  }
+  await notifyUser({
+    collegeId: order.collegeId,
+    recipientId: order.vendorOwnerId,
+    role: 'vendor',
+    orderId: id,
+    title: `Order ${order.orderNumber} Cancelled`,
+    body: reason,
+    type: 'cancel',
+  });
+  res.json({ ok: true, paymentStatus: nextPayStatus });
+});
+
+// ==========================================
+// VENDOR (RESTAURANT & SHOP) ROUTES
+// ==========================================
+app.post('/api/vendor/register', requireAuth, async (req, res) => {
+  await ensureSeeded();
+  const uid = req.authUser.uid;
+  const collegeId = safeStr(req.body.collegeId || req.profile?.collegeId, 64);
+  const cSnap = await db.collection('colleges').doc(collegeId).get();
+  if (!cSnap.exists) return res.status(404).json({ error: 'College not found.' });
+
+  const name = safeStr(req.body.name, 120);
+  if (!name) return res.status(400).json({ error: 'Shop/restaurant name is required.' });
+  const category = ['restaurant', 'food_stall', 'bakery_cafe', 'grocery', 'stationery', 'beverages'].includes(req.body.category)
+    ? req.body.category
+    : 'restaurant';
+
+  const imgMap = {
+    restaurant: '/images/biryani.jpg',
+    food_stall: '/images/snacks.jpg',
+    bakery_cafe: '/images/beverages.jpg',
+    grocery: '/images/grocery.jpg',
+    stationery: '/images/stationery.jpg',
+    beverages: '/images/beverages.jpg',
+  };
+
+  const vendorId = genId('v');
+  const ts = nowIso();
+  const vendor = {
+    id: vendorId,
+    collegeId,
+    ownerId: uid,
+    name,
+    ownerName: safeStr(req.body.ownerName || req.profile?.displayName || req.authUser.name, 120),
+    category,
+    description: safeStr(req.body.description, 400),
+    imageUrl: safeStr(req.body.imageUrl, 500) || imgMap[category],
+    zone: safeStr(req.body.zone || cSnap.data().deliveryZones?.[0] || 'Central Campus', 60),
+    shopAddress: safeStr(req.body.shopAddress, 200),
+    operatingHours: safeStr(req.body.operatingHours || '9:00 AM – 10:00 PM', 80),
+    isOpen: true,
+    isFeatured: false,
+    rating: 5.0,
+    reviewCount: 0,
+    avgPrepTimeMins: safeNum(req.body.avgPrepTimeMins, 3, 90, 15),
+    minOrderAmount: safeNum(req.body.minOrderAmount, 0, 1000, 40),
+    commissionRatePct: Number(cSnap.data().commissionRatePct ?? 12),
+    verificationStatus: 'pending',
+    phone: safeStr(req.body.phone, 20),
+    email: safeStr(req.body.email || req.authUser.email, 160),
+    createdAt: ts,
+    updatedAt: ts,
+  };
+
+  const batch = db.batch();
+  batch.set(db.collection('vendors').doc(vendorId), vendor);
+  batch.set(db.collection('vendorSecrets').doc(vendorId), {
+    vendorId,
+    collegeId,
+    upiHandle: safeStr(req.body.upiHandle, 100),
+    bankAccountName: safeStr(req.body.bankAccountName, 120),
+    bankAccountLast4: safeStr(req.body.bankAccountLast4, 10),
+    ifscCode: safeStr(req.body.ifscCode, 20),
+    fssaiOrLicenseRef: safeStr(req.body.fssaiOrLicenseRef, 80),
+    updatedAt: ts,
+  });
+  await batch.commit();
+
+  if (!req.profile || !['super_admin', 'college_admin'].includes(req.profile.role)) {
+    await db.collection('userProfiles').doc(uid).set(
+      {
+        uid,
+        email: (req.authUser.email || '').toLowerCase(),
+        displayName: req.profile?.displayName || req.authUser.name || vendor.ownerName,
+        collegeId,
+        role: 'vendor',
+        collegeIdNumber: vendorId,
+        phone: vendor.phone,
+        verificationStatus: 'pending',
+        savedAddresses: req.profile?.savedAddresses || [],
+        wishlist: req.profile?.wishlist || [],
+        favoriteVendors: req.profile?.favoriteVendors || [],
+        createdAt: req.profile?.createdAt || ts,
+        updatedAt: ts,
+      },
+      { merge: true }
+    );
+  }
+
+  await writeAudit({
+    collegeId,
+    actor: { uid, email: req.authUser.email, role: 'vendor' },
+    action: 'VENDOR_REGISTERED',
+    resourceType: 'vendor',
+    resourceId: vendorId,
+    details: `${name} (${category}) awaiting college approval`,
+  });
+
+  res.status(201).json({ vendor, message: 'Vendor application submitted for college admin approval.' });
+});
+
+app.get('/api/vendor/dashboard', requireAuth, async (req, res) => {
+  const uid = req.authUser.uid;
+  const requestedVendorId = safeStr(req.query.vendorId, 64);
+  const ownedSnap = await db.collection('vendors').where('ownerId', '==', uid).get();
+  let vendors = ownedSnap.docs
+    .map((d) => d.data())
+    .sort((a, b) => (b.createdAt || '').localeCompare(a.createdAt || ''));
+
+  let vendor = requestedVendorId
+    ? vendors.find((v) => v.id === requestedVendorId) || null
+    : vendors[0] || null;
+
+  if (!vendor && isSuperAdmin(req.profile) && requestedVendorId) {
+    const v = await db.collection('vendors').doc(requestedVendorId).get();
+    if (v.exists) {
+      vendor = v.data();
+      if (!vendors.some((x) => x.id === vendor.id)) vendors = [vendor, ...vendors];
+    }
+  }
+  if (!vendor) return res.json({ vendor: null, vendors: [], products: [], orders: [], payouts: [], analytics: null });
+
+  const [prodSnap, ordSnap, paySnap] = await Promise.all([
+    db.collection('products').where('vendorId', '==', vendor.id).get(),
+    db.collection('orders').where('vendorId', '==', vendor.id).get(),
+    db.collection('payouts').where('partyId', '==', uid).get(),
+  ]);
+
+  const products = prodSnap.docs.map((d) => d.data());
+  const rawOrders = ordSnap.docs
+    .map((d) => sanitizeOrderForCaller(d.data(), req.profile))
+    .sort((a, b) => (b.createdAt || '').localeCompare(a.createdAt || ''));
+  const orders = await Promise.all(
+    rawOrders.map(async (o) => {
+      if (['delivered', 'cancelled', 'rejected'].includes(o.status)) return o;
+      const sec = await db.collection('orderSecrets').doc(o.id).get();
+      return sec.exists ? { ...o, pickupOtpForVendor: sec.data().pickupOtp } : o;
+    })
+  );
+
+  const todayStr = new Date().toISOString().slice(0, 10);
+  const delivered = orders.filter((o) => o.status === 'delivered');
+  const todayOrders = orders.filter((o) => (o.createdAt || '').startsWith(todayStr));
+  const grossSales = delivered.reduce((s, o) => s + Number(o.subtotal || 0), 0);
+  const totalCommission = delivered.reduce((s, o) => s + Number(o.commissionAmount || 0), 0);
+  const netRevenue = delivered.reduce((s, o) => s + Number(o.vendorNetAmount || 0), 0);
+  const todaySales = todayOrders
+    .filter((o) => !['cancelled', 'rejected'].includes(o.status))
+    .reduce((s, o) => s + Number(o.subtotal || 0), 0);
+
+  // Best-selling products & peak hours
+  const productCounts = new Map();
+  const hourly = Array.from({ length: 12 }, (_, idx) => {
+    const hr = idx * 2;
+    return { label: `${hr}:00`, orders: 0 };
+  });
+  for (const o of orders) {
+    if (['cancelled', 'rejected'].includes(o.status)) continue;
+    const hr = new Date(o.createdAt).getHours();
+    hourly[Math.floor(hr / 2)].orders += 1;
+    for (const item of o.items || []) {
+      const prev = productCounts.get(item.name) || { name: item.name, qty: 0, revenue: 0 };
+      prev.qty += item.qty;
+      prev.revenue += item.lineTotal;
+      productCounts.set(item.name, prev);
+    }
+  }
+
+  res.json({
+    vendor,
+    vendors,
+    products,
+    orders,
+    payouts: paySnap.docs.map((d) => d.data()),
+    analytics: {
+      todayOrders: todayOrders.length,
+      incomingCount: orders.filter((o) => o.status === 'placed').length,
+      activeCount: orders.filter((o) => ['accepted', 'preparing', 'ready_for_pickup', 'rider_assigned', 'picked_up', 'out_for_delivery'].includes(o.status)).length,
+      completedCount: delivered.length,
+      cancelledCount: orders.filter((o) => ['cancelled', 'rejected'].includes(o.status)).length,
+      todaySales,
+      grossSales,
+      totalCommission,
+      netRevenue,
+      avgPrepTimeMins: vendor.avgPrepTimeMins || 15,
+      bestSellers: [...productCounts.values()].sort((a, b) => b.qty - a.qty).slice(0, 5),
+      peakHours: hourly,
+    },
+  });
+});
+
+app.put('/api/vendor/store', requireAuth, async (req, res) => {
+  const vendorId = safeStr(req.body.vendorId, 64);
+  const vSnap = await db.collection('vendors').doc(vendorId).get();
+  if (!vSnap.exists) return res.status(404).json({ error: 'Vendor not found.' });
+  const vendor = vSnap.data();
+  if (vendor.ownerId !== req.authUser.uid && !isCollegeAdminOf(req.profile, vendor.collegeId)) {
+    return res.status(403).json({ error: 'Not authorized to manage this vendor.' });
+  }
+  const updates = {
+    isOpen: safeBool(req.body.isOpen, vendor.isOpen),
+    operatingHours: safeStr(req.body.operatingHours ?? vendor.operatingHours, 80),
+    avgPrepTimeMins: safeNum(req.body.avgPrepTimeMins ?? vendor.avgPrepTimeMins, 3, 90, 15),
+    updatedAt: nowIso(),
+  };
+  await vSnap.ref.update(updates);
+  res.json({ vendor: { ...vendor, ...updates } });
+});
+
+// Parse OCR text lines from a menu photo into structured orderable items
+function parseMenuOcrText(rawText = '') {
+  const lines = String(rawText || '')
+    .split(/\r?\n/)
+    .map((l) => l.replace(/\s+/g, ' ').trim())
+    .filter((l) => l.length >= 3);
+
+  const nonVegRe = /\b(chicken|mutton|fish|egg|eggs|prawn|prawns|meat|keema|pepperoni|bacon|ham|beef|pork|non[- ]?veg)\b/i;
+  const headingRe = /^(starters?|appetizers?|mains?|main course|biryani|rice|noodles|chinese|rolls?|wraps?|sandwiches?|burgers?|pizza|snacks?|beverages?|drinks?|shakes?|coffee|tea|chai|desserts?|sweets?|breakfast|thali|combos?|grocery|essentials|stationery|sides?)$/i;
+  const priceLineRe = /^(.{2,65}?)\s*(?:[-:–—.|]+|\s)\s*(?:₹|rs\.?|inr)?\s*(\d{2,4})(?:\s*\/-|\s*\.00)?\s*$/i;
+
+  let currentCategory = 'Specials';
+  const items = [];
+  const seen = new Set();
+
+  for (const line of lines) {
+    const cleaned = line.replace(/[|•·▪︎*]+/g, ' ').trim();
+    if (!cleaned) continue;
+    const headingClean = cleaned.replace(/[:\-–—]/g, '').trim();
+    if (headingClean.length <= 24 && headingRe.test(headingClean)) {
+      currentCategory = headingClean.replace(/\b\w/g, (c) => c.toUpperCase());
+      continue;
+    }
+    const m = cleaned.match(priceLineRe);
+    if (!m) continue;
+    const name = m[1].replace(/[.\-–—:]+$/g, '').replace(/^\d+[.)]\s*/, '').trim();
+    const price = Number(m[2]);
+    if (name.length < 2 || !Number.isFinite(price) || price < 5 || price > 9999) continue;
+    const key = name.toLowerCase();
+    if (seen.has(key)) continue;
+    seen.add(key);
+
+    let category = currentCategory;
+    if (/coffee|tea|chai|lassi|shake|juice|soda|cola|mojito|drink/i.test(name)) category = 'Beverages';
+    else if (/biryani|pulao|thali|rice|paneer|dal|curry/i.test(name)) category = 'Meals & Biryani';
+    else if (/momo|fries|sandwich|burger|maggi|wrap|roll|puff|samosa/i.test(name)) category = 'Snacks';
+    else if (/notebook|pen|pencil|calc|highlighter|marker|diary|scale/i.test(name)) category = 'Stationery';
+
+    items.push({
+      name: name.slice(0, 100),
+      category,
+      description: `Freshly added from uploaded menu (${category}).`,
+      price,
+      facultyPrice: Math.max(5, Math.round(price * 0.92)),
+      isVeg: !nonVegRe.test(name),
+      prepTimeMins: category === 'Beverages' ? 8 : 15,
+    });
+    if (items.length >= 40) break;
+  }
+  return items;
+}
+
+app.post('/api/vendor/menu-from-image', requireAuth, async (req, res) => {
+  const vendorId = safeStr(req.body.vendorId, 64);
+  const vSnap = await db.collection('vendors').doc(vendorId).get();
+  if (!vSnap.exists) return res.status(404).json({ error: 'Vendor not found.' });
+  const vendor = vSnap.data();
+  if (vendor.ownerId !== req.authUser.uid && !isCollegeAdminOf(req.profile, vendor.collegeId)) {
+    return res.status(403).json({ error: 'Not authorized to scan menu for this vendor.' });
+  }
+
+  const imageBase64 = String(req.body.imageBase64 || '').replace(/^data:image\/[a-zA-Z0-9+.-]+;base64,/, '');
+  const mimeType = safeStr(req.body.mimeType || 'image/jpeg', 40);
+  const ocrText = String(req.body.ocrText || '').slice(0, 15000);
+
+  // Use Gemini 2.5 Flash Vision when GEMINI_API_KEY is configured
+  const geminiKey = process.env.GEMINI_API_KEY || process.env.GOOGLE_API_KEY || '';
+  if (geminiKey && imageBase64.length > 100) {
+    try {
+      const apiRes = await fetch(
+        `https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash:generateContent?key=${encodeURIComponent(geminiKey)}`,
+        {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            contents: [
+              {
+                parts: [
+                  {
+                    text: 'Extract every visible food, drink, grocery, or shop item with its INR price from this menu image. Return ONLY valid JSON array with objects: [{"name":string,"category":string,"description":string,"price":number,"isVeg":boolean,"prepTimeMins":number}]. Do not invent items not visible in the image.',
+                  },
+                  { inline_data: { mime_type: mimeType, data: imageBase64 } },
+                ],
+              },
+            ],
+            generationConfig: { responseMimeType: 'application/json', temperature: 0.1 },
+          }),
+        }
+      );
+      if (apiRes.ok) {
+        const payload = await apiRes.json();
+        const raw = payload?.candidates?.[0]?.content?.parts?.[0]?.text || '[]';
+        const parsed = JSON.parse(raw);
+        if (Array.isArray(parsed)) {
+          const items = parsed
+            .slice(0, 40)
+            .filter((x) => x && x.name && Number(x.price) > 0)
+            .map((x) => ({
+              name: safeStr(x.name, 100),
+              category: safeStr(x.category || 'Specials', 50),
+              description: safeStr(x.description || '', 240),
+              price: Math.round(safeNum(x.price, 1, 50000, 99)),
+              facultyPrice: Math.round(safeNum(x.price, 1, 50000, 99) * 0.92),
+              isVeg: x.isVeg !== false,
+              prepTimeMins: Math.round(safeNum(x.prepTimeMins, 2, 90, 15)),
+            }));
+          return res.json({ engine: 'gemini-vision', items });
+        }
+      }
+    } catch (err) {
+      console.error('Gemini Vision menu parse fallback:', err.message);
+    }
+  }
+
+  // Fallback: smart parser over real OCR text extracted in the browser
+  const items = parseMenuOcrText(ocrText);
+  return res.json({
+    engine: 'ocr-parser',
+    geminiConfigured: Boolean(geminiKey),
+    items,
+  });
+});
+
+app.post('/api/vendor/products/bulk', requireAuth, async (req, res) => {
+  const vendorId = safeStr(req.body.vendorId, 64);
+  const vSnap = await db.collection('vendors').doc(vendorId).get();
+  if (!vSnap.exists) return res.status(404).json({ error: 'Vendor not found.' });
+  const vendor = vSnap.data();
+  if (vendor.ownerId !== req.authUser.uid && !isCollegeAdminOf(req.profile, vendor.collegeId)) {
+    return res.status(403).json({ error: 'Not authorized to publish menu items for this vendor.' });
+  }
+
+  const rawItems = Array.isArray(req.body.items) ? req.body.items.slice(0, 40) : [];
+  if (rawItems.length === 0) return res.status(400).json({ error: 'No valid menu items provided.' });
+
+  const imgForCat = (cat = '') => {
+    const c = cat.toLowerCase();
+    if (c.includes('bev') || c.includes('drink') || c.includes('coffee') || c.includes('tea') || c.includes('shake')) return '/images/beverages.jpg';
+    if (c.includes('snack') || c.includes('momo') || c.includes('burger') || c.includes('sand')) return '/images/snacks.jpg';
+    if (c.includes('groc') || c.includes('fruit') || c.includes('essential')) return '/images/grocery.jpg';
+    if (c.includes('stat') || c.includes('book') || c.includes('pen')) return '/images/stationery.jpg';
+    return vendor.imageUrl || '/images/biryani.jpg';
+  };
+
+  const batch = db.batch();
+  const created = [];
+  const ts = nowIso();
+  for (const r of rawItems) {
+    const name = safeStr(r.name, 120);
+    const price = safeNum(r.price, 1, 50_000, 0);
+    if (!name || price <= 0) continue;
+    const id = genId('p');
+    const category = safeStr(r.category || 'Specials', 60);
+    const product = {
+      id,
+      collegeId: vendor.collegeId,
+      vendorId: vendor.id,
+      vendorOwnerId: vendor.ownerId,
+      name,
+      description: safeStr(r.description || `Freshly prepared at ${vendor.name}.`, 400),
+      category,
+      imageUrl: safeStr(r.imageUrl, 500) || imgForCat(category),
+      price: Math.round(price),
+      facultyPrice: r.facultyPrice ? Math.round(safeNum(r.facultyPrice, 0, 50_000, 0)) : Math.round(price * 0.92),
+      discountPct: safeNum(r.discountPct, 0, 80, 0),
+      isVeg: safeBool(r.isVeg, true),
+      inStock: true,
+      stockQty: safeNum(r.stockQty, 1, 9999, 30),
+      prepTimeMins: safeNum(r.prepTimeMins, 2, 120, vendor.avgPrepTimeMins || 15),
+      variants: [],
+      addOns: [],
+      isPopular: false,
+      isPromoted: false,
+      rating: 5.0,
+      tags: ['Menu Scan'],
+      createdAt: ts,
+      updatedAt: ts,
+    };
+    batch.set(db.collection('products').doc(id), product);
+    created.push(product);
+  }
+  if (created.length === 0) return res.status(400).json({ error: 'All items were missing a name or positive price.' });
+  await batch.commit();
+
+  await writeAudit({
+    collegeId: vendor.collegeId,
+    actor: { uid: req.authUser.uid, email: req.authUser.email, role: req.profile?.role || 'vendor' },
+    action: 'VENDOR_BULK_MENU_PUBLISHED',
+    resourceType: 'vendor',
+    resourceId: vendor.id,
+    details: `Published ${created.length} menu item(s) from image scan`,
+  });
+
+  res.status(201).json({ count: created.length, products: created });
+});
+
+app.post('/api/vendor/products', requireAuth, async (req, res) => {
+  const vendorId = safeStr(req.body.vendorId, 64);
+  const vSnap = await db.collection('vendors').doc(vendorId).get();
+  if (!vSnap.exists) return res.status(404).json({ error: 'Vendor not found.' });
+  const vendor = vSnap.data();
+  if (vendor.ownerId !== req.authUser.uid && !isCollegeAdminOf(req.profile, vendor.collegeId)) {
+    return res.status(403).json({ error: 'Not authorized to add products for this vendor.' });
+  }
+
+  const name = safeStr(req.body.name, 120);
+  if (!name) return res.status(400).json({ error: 'Product name required.' });
+  const id = genId('p');
+  const product = {
+    id,
+    collegeId: vendor.collegeId,
+    vendorId: vendor.id,
+    vendorOwnerId: vendor.ownerId,
+    name,
+    description: safeStr(req.body.description, 400),
+    category: safeStr(req.body.category || 'Specials', 60),
+    imageUrl: safeStr(req.body.imageUrl, 500) || vendor.imageUrl || '/images/biryani.jpg',
+    price: safeNum(req.body.price, 1, 50_000, 99),
+    facultyPrice: req.body.facultyPrice ? safeNum(req.body.facultyPrice, 1, 50_000, 0) : 0,
+    discountPct: safeNum(req.body.discountPct, 0, 80, 0),
+    isVeg: safeBool(req.body.isVeg, true),
+    inStock: safeBool(req.body.inStock, true),
+    stockQty: safeNum(req.body.stockQty, 0, 9999, 25),
+    prepTimeMins: safeNum(req.body.prepTimeMins, 2, 120, vendor.avgPrepTimeMins || 15),
+    variants: Array.isArray(req.body.variants) ? req.body.variants.slice(0, 6) : [],
+    addOns: Array.isArray(req.body.addOns) ? req.body.addOns.slice(0, 8) : [],
+    isPopular: safeBool(req.body.isPopular, false),
+    isPromoted: false,
+    rating: 5.0,
+    tags: [],
+    createdAt: nowIso(),
+    updatedAt: nowIso(),
+  };
+  await db.collection('products').doc(id).set(product);
+  res.status(201).json({ product });
+});
+
+app.put('/api/vendor/products/:id', requireAuth, async (req, res) => {
+  const pSnap = await db.collection('products').doc(safeStr(req.params.id, 64)).get();
+  if (!pSnap.exists) return res.status(404).json({ error: 'Product not found.' });
+  const p = pSnap.data();
+  if (p.vendorOwnerId !== req.authUser.uid && !isCollegeAdminOf(req.profile, p.collegeId)) {
+    return res.status(403).json({ error: 'Not authorized to edit this product.' });
+  }
+  const updates = {
+    name: safeStr(req.body.name ?? p.name, 120),
+    description: safeStr(req.body.description ?? p.description, 400),
+    category: safeStr(req.body.category ?? p.category, 60),
+    price: safeNum(req.body.price ?? p.price, 1, 50_000, p.price),
+    facultyPrice: req.body.facultyPrice !== undefined ? safeNum(req.body.facultyPrice, 0, 50_000, 0) : p.facultyPrice,
+    discountPct: safeNum(req.body.discountPct ?? p.discountPct, 0, 80, 0),
+    inStock: safeBool(req.body.inStock, p.inStock),
+    stockQty: safeNum(req.body.stockQty ?? p.stockQty, 0, 9999, p.stockQty),
+    prepTimeMins: safeNum(req.body.prepTimeMins ?? p.prepTimeMins, 2, 120, p.prepTimeMins),
+    updatedAt: nowIso(),
+  };
+  await pSnap.ref.update(updates);
+  res.json({ product: { ...p, ...updates } });
+});
+
+app.delete('/api/vendor/products/:id', requireAuth, async (req, res) => {
+  const pSnap = await db.collection('products').doc(safeStr(req.params.id, 64)).get();
+  if (!pSnap.exists) return res.status(404).json({ error: 'Product not found.' });
+  const p = pSnap.data();
+  if (p.vendorOwnerId !== req.authUser.uid && !isCollegeAdminOf(req.profile, p.collegeId)) {
+    return res.status(403).json({ error: 'Not authorized to delete this product.' });
+  }
+  await pSnap.ref.delete();
+  res.json({ ok: true });
+});
+
+app.post('/api/vendor/orders/:id/action', requireAuth, async (req, res) => {
+  const id = safeStr(req.params.id, 64);
+  const action = safeStr(req.body.action, 30);
+  const snap = await db.collection('orders').doc(id).get();
+  if (!snap.exists) return res.status(404).json({ error: 'Order not found.' });
+  const order = snap.data();
+
+  if (order.vendorOwnerId !== req.authUser.uid && !isCollegeAdminOf(req.profile, order.collegeId)) {
+    return res.status(403).json({ error: 'Not authorized to update this order.' });
+  }
+
+  const ts = nowIso();
+  if (action === 'accept') {
+    if (order.status !== 'placed') return res.status(400).json({ error: 'Order is no longer awaiting acceptance.' });
+    await snap.ref.update({
+      status: 'accepted',
+      statusHistory: FieldValue.arrayUnion({ status: 'accepted', at: ts, byRole: 'vendor', note: 'Accepted by vendor' }),
+      updatedAt: ts,
+    });
+    const dispatchResult = await runDispatchEngine({ ...order, status: 'accepted' });
+    await notifyUser({
+      collegeId: order.collegeId,
+      recipientId: order.customerId,
+      role: order.customerRole,
+      orderId: id,
+      title: `${order.vendorName} Accepted Your Order`,
+      body: `Order ${order.orderNumber} is confirmed. Looking for a nearby campus delivery partner.`,
+    });
+    return res.json({ ok: true, status: 'accepted', dispatch: dispatchResult });
+  }
+
+  if (action === 'reject') {
+    if (!['placed', 'accepted'].includes(order.status)) {
+      return res.status(400).json({ error: 'Cannot reject at this stage.' });
+    }
+    const reason = safeStr(req.body.reason || 'Item unavailable', 240);
+    const nextPayStatus = order.paymentStatus === 'authorized_sandbox' ? 'refunded' : order.paymentStatus;
+    await snap.ref.update({
+      status: 'rejected',
+      rejectReason: reason,
+      paymentStatus: nextPayStatus,
+      statusHistory: FieldValue.arrayUnion({ status: 'rejected', at: ts, byRole: 'vendor', note: reason }),
+      updatedAt: ts,
+    });
+    if (nextPayStatus === 'refunded') {
+      await recordLedger({
+        collegeId: order.collegeId,
+        orderId: id,
+        partyId: order.customerId,
+        partyType: 'customer',
+        entryType: 'refund',
+        amount: order.totalAmount,
+        status: 'refunded_sandbox',
+        note: `Vendor rejected ${order.orderNumber}: ${reason}`,
+      });
+    }
+    await notifyUser({
+      collegeId: order.collegeId,
+      recipientId: order.customerId,
+      role: order.customerRole,
+      orderId: id,
+      title: `Order ${order.orderNumber} Rejected`,
+      body: `${order.vendorName}: ${reason}. Sandbox payment refunded if charged.`,
+      type: 'cancel',
+    });
+    return res.json({ ok: true, status: 'rejected', paymentStatus: nextPayStatus });
+  }
+
+  if (action === 'preparing') {
+    await snap.ref.update({
+      status: 'preparing',
+      statusHistory: FieldValue.arrayUnion({ status: 'preparing', at: ts, byRole: 'vendor', note: 'Preparation started' }),
+      updatedAt: ts,
+    });
+    await notifyUser({
+      collegeId: order.collegeId,
+      recipientId: order.customerId,
+      orderId: id,
+      title: `Preparing ${order.orderNumber}`,
+      body: `${order.vendorName} has started preparing your order.`,
+    });
+    return res.json({ ok: true, status: 'preparing' });
+  }
+
+  if (action === 'ready_for_pickup') {
+    await snap.ref.update({
+      status: 'ready_for_pickup',
+      statusHistory: FieldValue.arrayUnion({ status: 'ready_for_pickup', at: ts, byRole: 'vendor', note: 'Ready at counter' }),
+      updatedAt: ts,
+    });
+    if (order.riderId) {
+      await notifyUser({
+        collegeId: order.collegeId,
+        recipientId: order.riderId,
+        role: 'delivery_partner',
+        orderId: id,
+        title: `Pickup Ready · ${order.orderNumber}`,
+        body: `Collect from ${order.vendorName} and confirm Pickup OTP with staff.`,
+      });
+    }
+    await notifyUser({
+      collegeId: order.collegeId,
+      recipientId: order.customerId,
+      orderId: id,
+      title: `Order ${order.orderNumber} Ready`,
+      body: `Packed & awaiting delivery partner pickup.`,
+    });
+    return res.json({ ok: true, status: 'ready_for_pickup' });
+  }
+
+  if (action === 'request_rider') {
+    if (order.riderId) return res.status(400).json({ error: 'A delivery partner is already assigned.' });
+    const dispatchResult = await runDispatchEngine(order);
+    return res.json({ ok: true, dispatch: dispatchResult });
+  }
+
+  return res.status(400).json({ error: `Unsupported action: ${action}` });
+});
+
+// ==========================================
+// DELIVERY PARTNER (RIDER) & DISPATCH ROUTES
+// ==========================================
+app.get('/api/rider/dashboard', requireAuth, async (req, res) => {
+  const uid = req.authUser.uid;
+  const [rSnap, dspSnap, ordSnap, paySnap] = await Promise.all([
+    db.collection('riders').doc(uid).get(),
+    db.collection('dispatchRequests').where('riderId', '==', uid).where('status', '==', 'pending').get(),
+    db.collection('orders').where('riderId', '==', uid).get(),
+    db.collection('payouts').where('partyId', '==', uid).get(),
+  ]);
+  const rider = rSnap.exists ? rSnap.data() : null;
+  const now = Date.now();
+  const requests = dspSnap.docs
+    .map((d) => d.data())
+    .filter((r) => new Date(r.expiresAt).getTime() > now)
+    .sort((a, b) => (b.createdAt || '').localeCompare(a.createdAt || ''));
+  const orders = ordSnap.docs
+    .map((d) => sanitizeOrderForCaller(d.data(), req.profile))
+    .sort((a, b) => (b.createdAt || '').localeCompare(a.createdAt || ''));
+  res.json({
+    rider,
+    requests,
+    activeOrders: orders.filter((o) => !['delivered', 'cancelled', 'rejected'].includes(o.status)),
+    completedOrders: orders.filter((o) => o.status === 'delivered').slice(0, 30),
+    payouts: paySnap.docs.map((d) => d.data()),
+  });
+});
+
+app.put('/api/rider/availability', requireAuth, async (req, res) => {
+  const uid = req.authUser.uid;
+  const rSnap = await db.collection('riders').doc(uid).get();
+  if (!rSnap.exists) return res.status(404).json({ error: 'Complete delivery partner registration first.' });
+  const rider = rSnap.data();
+  if (rider.verificationStatus !== 'verified' && req.body.isOnline === true) {
+    return res.status(403).json({
+      error: 'Your delivery partner profile must be verified by your college admin before going online.',
+    });
+  }
+  const updates = {
+    isOnline: safeBool(req.body.isOnline, rider.isOnline),
+    isPaused: safeBool(req.body.isPaused, rider.isPaused),
+    currentZone: safeStr(req.body.currentZone || rider.currentZone, 60),
+    lastHeartbeatAt: nowIso(),
+    updatedAt: nowIso(),
+  };
+  await rSnap.ref.update(updates);
+  res.json({ rider: { ...rider, ...updates } });
+});
+
+app.post('/api/dispatch/:reqId/accept', requireAuth, async (req, res) => {
+  const uid = req.authUser.uid;
+  const reqId = safeStr(req.params.reqId, 64);
+
+  try {
+    const result = await db.runTransaction(async (tx) => {
+      const reqRef = db.collection('dispatchRequests').doc(reqId);
+      const reqSnap = await tx.get(reqRef);
+      if (!reqSnap.exists) throw new Error('Dispatch request not found.');
+      const dsp = reqSnap.data();
+      if (dsp.riderId !== uid) throw new Error('This request belongs to another rider.');
+      if (dsp.status !== 'pending') throw new Error('This request is no longer active.');
+
+      const riderRef = db.collection('riders').doc(uid);
+      const riderSnap = await tx.get(riderRef);
+      if (!riderSnap.exists) throw new Error('Rider profile missing.');
+      const rider = riderSnap.data();
+      if (rider.verificationStatus !== 'verified' || !rider.isOnline || rider.isPaused) {
+        throw new Error('You must be verified, online, and unpaused to accept deliveries.');
+      }
+      if (Number(rider.activeOrderCount || 0) >= Number(rider.maxCapacity || 2)) {
+        throw new Error('Maximum active delivery capacity reached.');
+      }
+
+      const ordRef = db.collection('orders').doc(dsp.orderId);
+      const ordSnap = await tx.get(ordRef);
+      if (!ordSnap.exists) throw new Error('Order not found.');
+      const order = ordSnap.data();
+      if (order.riderId) throw new Error('Another rider already accepted this order.');
+      if (['cancelled', 'rejected', 'delivered'].includes(order.status)) {
+        throw new Error('This order was cancelled or completed.');
+      }
+
+      const ts = nowIso();
+      tx.update(reqRef, { status: 'accepted', acceptedAt: ts });
+      tx.update(ordRef, {
+        riderId: uid,
+        riderName: rider.fullName,
+        riderPhoneMasked: maskPhone(rider.phone),
+        deliveryMode: rider.deliveryMode,
+        riderFeeAmount: dsp.payoutAmount,
+        status: order.status === 'ready_for_pickup' ? 'rider_assigned' : 'rider_assigned',
+        statusHistory: FieldValue.arrayUnion({
+          status: 'rider_assigned',
+          at: ts,
+          byRole: 'delivery_partner',
+          note: `${rider.fullName} (${rider.deliveryMode}) assigned`,
+        }),
+        updatedAt: ts,
+      });
+      tx.update(riderRef, {
+        activeOrderCount: FieldValue.increment(1),
+        lastHeartbeatAt: ts,
+        updatedAt: ts,
+      });
+      return { order, rider, payoutAmount: dsp.payoutAmount };
+    });
+
+    // Cancel competing pending requests for same order
+    const others = await db
+      .collection('dispatchRequests')
+      .where('orderId', '==', result.order.id)
+      .where('status', '==', 'pending')
+      .get();
+    for (const d of others.docs) {
+      if (d.id !== reqId) await d.ref.update({ status: 'expired' });
+    }
+
+    await notifyUser({
+      collegeId: result.order.collegeId,
+      recipientId: result.order.customerId,
+      orderId: result.order.id,
+      title: `Rider Assigned · ${result.rider.fullName}`,
+      body: `Heading to ${result.order.vendorName} on ${result.rider.deliveryMode}.`,
+    });
+    await notifyUser({
+      collegeId: result.order.collegeId,
+      recipientId: result.order.vendorOwnerId,
+      role: 'vendor',
+      orderId: result.order.id,
+      title: `Rider Assigned · ${result.order.orderNumber}`,
+      body: `${result.rider.fullName} is coming for pickup. Verify Pickup OTP.`,
+    });
+
+    res.json({ ok: true, orderId: result.order.id });
+  } catch (err) {
+    res.status(409).json({ error: err.message });
+  }
+});
+
+app.post('/api/dispatch/:reqId/reject', requireAuth, async (req, res) => {
+  const reqRef = db.collection('dispatchRequests').doc(safeStr(req.params.reqId, 64));
+  const snap = await reqRef.get();
+  if (!snap.exists || snap.data().riderId !== req.authUser.uid) {
+    return res.status(404).json({ error: 'Request not found.' });
+  }
+  await reqRef.update({ status: 'rejected' });
+  res.json({ ok: true });
+});
+
+app.post('/api/rider/orders/:id/pickup', requireAuth, async (req, res) => {
+  const id = safeStr(req.params.id, 64);
+  const otp = safeStr(req.body.otp, 10);
+  const [ordSnap, secSnap] = await Promise.all([
+    db.collection('orders').doc(id).get(),
+    db.collection('orderSecrets').doc(id).get(),
+  ]);
+  if (!ordSnap.exists || !secSnap.exists) return res.status(404).json({ error: 'Order not found.' });
+  const order = ordSnap.data();
+  if (order.riderId !== req.authUser.uid) return res.status(403).json({ error: 'Not assigned to this order.' });
+  if (otp !== secSnap.data().pickupOtp) {
+    return res.status(400).json({ error: 'Invalid Pickup OTP. Check the code with vendor staff.' });
+  }
+
+  const ts = nowIso();
+  await ordSnap.ref.update({
+    status: 'picked_up',
+    statusHistory: FieldValue.arrayUnion({ status: 'picked_up', at: ts, byRole: 'delivery_partner', note: 'Pickup OTP verified' }),
+    updatedAt: ts,
+  });
+  await notifyUser({
+    collegeId: order.collegeId,
+    recipientId: order.customerId,
+    orderId: id,
+    title: `Order ${order.orderNumber} Picked Up!`,
+    body: `${order.riderName} collected your order and is on the way.`,
+  });
+  res.json({ ok: true, status: 'picked_up' });
+});
+
+app.post('/api/rider/orders/:id/out-for-delivery', requireAuth, async (req, res) => {
+  const id = safeStr(req.params.id, 64);
+  const ordSnap = await db.collection('orders').doc(id).get();
+  if (!ordSnap.exists) return res.status(404).json({ error: 'Order not found.' });
+  const order = ordSnap.data();
+  if (order.riderId !== req.authUser.uid) return res.status(403).json({ error: 'Not assigned to this order.' });
+  const ts = nowIso();
+  await ordSnap.ref.update({
+    status: 'out_for_delivery',
+    statusHistory: FieldValue.arrayUnion({ status: 'out_for_delivery', at: ts, byRole: 'delivery_partner', note: 'En route to drop point' }),
+    updatedAt: ts,
+  });
+  res.json({ ok: true, status: 'out_for_delivery' });
+});
+
+app.post('/api/rider/orders/:id/deliver', requireAuth, async (req, res) => {
+  const id = safeStr(req.params.id, 64);
+  const otp = safeStr(req.body.otp, 10);
+  const [ordSnap, secSnap] = await Promise.all([
+    db.collection('orders').doc(id).get(),
+    db.collection('orderSecrets').doc(id).get(),
+  ]);
+  if (!ordSnap.exists || !secSnap.exists) return res.status(404).json({ error: 'Order not found.' });
+  const order = ordSnap.data();
+  if (order.riderId !== req.authUser.uid) return res.status(403).json({ error: 'Not assigned to this order.' });
+  if (order.status === 'delivered') return res.json({ ok: true, alreadyDelivered: true });
+  if (otp !== secSnap.data().deliveryOtp) {
+    return res.status(400).json({ error: 'Invalid Delivery OTP. Ask the customer for their 4-digit code.' });
+  }
+
+  const ts = nowIso();
+  const riderEarn = Number(order.riderFeeAmount || 20);
+  const batch = db.batch();
+  batch.update(ordSnap.ref, {
+    status: 'delivered',
+    deliveredAt: ts,
+    statusHistory: FieldValue.arrayUnion({ status: 'delivered', at: ts, byRole: 'delivery_partner', note: 'Delivery OTP verified' }),
+    updatedAt: ts,
+  });
+  batch.update(db.collection('riders').doc(req.authUser.uid), {
+    activeOrderCount: FieldValue.increment(-1),
+    completedDeliveries: FieldValue.increment(1),
+    todayEarnings: FieldValue.increment(riderEarn),
+    weeklyEarnings: FieldValue.increment(riderEarn),
+    monthlyEarnings: FieldValue.increment(riderEarn),
+    pendingPayout: FieldValue.increment(riderEarn),
+    totalEarnings: FieldValue.increment(riderEarn),
+    updatedAt: ts,
+  });
+  await batch.commit();
+
+  // Immutable financial ledger entries
+  await Promise.all([
+    recordLedger({
+      collegeId: order.collegeId,
+      orderId: id,
+      partyId: req.authUser.uid,
+      partyType: 'rider',
+      entryType: 'rider_earning',
+      amount: riderEarn,
+      note: `Completed delivery ${order.orderNumber}`,
+    }),
+    recordLedger({
+      collegeId: order.collegeId,
+      orderId: id,
+      partyId: order.vendorOwnerId,
+      partyType: 'vendor',
+      entryType: 'vendor_earning',
+      amount: order.vendorNetAmount,
+      note: `Net earning after ${order.commissionRatePct}% commission on ${order.orderNumber}`,
+    }),
+    recordLedger({
+      collegeId: order.collegeId,
+      orderId: id,
+      partyId: 'platform',
+      partyType: 'platform',
+      entryType: 'platform_commission',
+      amount: order.platformRevenueAmount,
+      note: `Commission + service fee on ${order.orderNumber}`,
+    }),
+    notifyUser({
+      collegeId: order.collegeId,
+      recipientId: order.customerId,
+      orderId: id,
+      title: `Delivered! Enjoy your order`,
+      body: `Order ${order.orderNumber} was handed over safely.`,
+    }),
+    notifyUser({
+      collegeId: order.collegeId,
+      recipientId: order.vendorOwnerId,
+      role: 'vendor',
+      orderId: id,
+      title: `Order ${order.orderNumber} Completed`,
+      body: `₹${order.vendorNetAmount} net credited to your ledger.`,
+    }),
+    writeAudit({
+      collegeId: order.collegeId,
+      actor: { uid: req.authUser.uid, email: req.authUser.email, role: 'delivery_partner' },
+      action: 'ORDER_DELIVERED',
+      resourceType: 'order',
+      resourceId: id,
+      details: `Delivered ${order.orderNumber} via OTP verification`,
+    }),
+  ]);
+
+  res.json({ ok: true, status: 'delivered', earned: riderEarn });
+});
+
+app.post('/api/payouts/request', requireAuth, async (req, res) => {
+  const uid = req.authUser.uid;
+  const amount = Math.round(safeNum(req.body.amount, 10, 500_000, 0));
+  const partyType = req.body.partyType === 'vendor' ? 'vendor' : 'rider';
+  const method = safeStr(req.body.method || 'UPI Transfer', 60);
+  if (amount <= 0) return res.status(400).json({ error: 'Enter a valid payout amount.' });
+
+  const id = genId('pay');
+  const doc = {
+    id,
+    collegeId: req.profile?.collegeId || 'parul-university',
+    partyId: uid,
+    partyType,
+    partyName: req.profile?.displayName || req.authUser.name || 'Partner',
+    amount,
+    method,
+    status: 'requested',
+    referenceId: '',
+    requestedAt: nowIso(),
+    processedAt: '',
+    processedBy: '',
+  };
+  await db.collection('payouts').doc(id).set(doc);
+  res.status(201).json({ payout: doc, note: 'Payout requested. Admin must confirm transfer before completion.' });
+});
+
+// ==========================================
+// NOTIFICATIONS & SUPPORT / SAFETY TICKETS
+// ==========================================
+app.get('/api/notifications', requireAuth, async (req, res) => {
+  const snap = await db.collection('notifications').where('recipientId', '==', req.authUser.uid).get();
+  const list = snap.docs
+    .map((d) => d.data())
+    .sort((a, b) => (b.createdAt || '').localeCompare(a.createdAt || ''))
+    .slice(0, 50);
+  res.json({ notifications: list });
+});
+
+app.post('/api/notifications/read-all', requireAuth, async (req, res) => {
+  const snap = await db
+    .collection('notifications')
+    .where('recipientId', '==', req.authUser.uid)
+    .where('isRead', '==', false)
+    .get();
+  const batch = db.batch();
+  for (const d of snap.docs) batch.update(d.ref, { isRead: true });
+  await batch.commit();
+  res.json({ ok: true, count: snap.size });
+});
+
+app.post('/api/tickets', requireAuth, async (req, res) => {
+  const category = ['order_issue', 'safety_sos', 'refund', 'payment', 'onboarding', 'technical'].includes(req.body.category)
+    ? req.body.category
+    : 'order_issue';
+  const id = genId('tkt');
+  const ts = nowIso();
+  const ticket = {
+    id,
+    collegeId: req.profile?.collegeId || safeStr(req.body.collegeId || 'platform', 64),
+    ownerId: req.authUser.uid,
+    ownerRole: req.profile?.role || 'user',
+    ownerName: req.profile?.displayName || req.authUser.name || req.authUser.email,
+    orderId: safeStr(req.body.orderId, 64),
+    category,
+    priority: category === 'safety_sos' ? 'critical' : safeStr(req.body.priority || 'normal', 20),
+    subject: safeStr(req.body.subject || (category === 'safety_sos' ? 'Emergency SOS Alert' : 'Support Request'), 140),
+    description: safeStr(req.body.description, 1000),
+    status: 'open',
+    resolution: '',
+    createdAt: ts,
+    updatedAt: ts,
+  };
+  await db.collection('supportTickets').doc(id).set(ticket);
+  res.status(201).json({ ticket });
+});
+
+app.get('/api/tickets', requireAuth, async (req, res) => {
+  let snap;
+  if (isSuperAdmin(req.profile) && req.query.scope === 'admin') {
+    snap = await db.collection('supportTickets').get();
+  } else if (req.profile?.role === 'college_admin' && req.profile.verificationStatus === 'verified' && req.query.scope === 'admin') {
+    snap = await db.collection('supportTickets').where('collegeId', '==', req.profile.collegeId).get();
+  } else {
+    snap = await db.collection('supportTickets').where('ownerId', '==', req.authUser.uid).get();
+  }
+  const tickets = snap.docs
+    .map((d) => d.data())
+    .sort((a, b) => (b.createdAt || '').localeCompare(a.createdAt || ''))
+    .slice(0, 80);
+  res.json({ tickets });
+});
+
+// ==========================================
+// ADMIN PORTAL (SUPER ADMIN + COLLEGE ADMIN)
+// ==========================================
+app.get('/api/admin/overview', requireAuth, async (req, res) => {
+  const superMode = isSuperAdmin(req.profile);
+  const collegeAdmin = req.profile?.role === 'college_admin' && req.profile?.verificationStatus === 'verified';
+  if (!superMode && !collegeAdmin) {
+    return res.status(403).json({ error: 'Administrator access required.', code: 'FORBIDDEN' });
+  }
+
+  const filterCollegeId = superMode
+    ? safeStr(req.query.collegeId, 64)
+    : req.profile.collegeId;
+
+  const [colSnap, userSnap, vendSnap, ridSnap, ordSnap, paySnap, tktSnap, locSnap, cpnSnap, audSnap] = await Promise.all([
+    db.collection('colleges').get(),
+    filterCollegeId ? db.collection('userProfiles').where('collegeId', '==', filterCollegeId).get() : db.collection('userProfiles').get(),
+    filterCollegeId ? db.collection('vendors').where('collegeId', '==', filterCollegeId).get() : db.collection('vendors').get(),
+    filterCollegeId ? db.collection('riders').where('collegeId', '==', filterCollegeId).get() : db.collection('riders').get(),
+    filterCollegeId ? db.collection('orders').where('collegeId', '==', filterCollegeId).get() : db.collection('orders').get(),
+    filterCollegeId ? db.collection('payouts').where('collegeId', '==', filterCollegeId).get() : db.collection('payouts').get(),
+    filterCollegeId ? db.collection('supportTickets').where('collegeId', '==', filterCollegeId).get() : db.collection('supportTickets').get(),
+    filterCollegeId ? db.collection('campusLocations').where('collegeId', '==', filterCollegeId).get() : db.collection('campusLocations').get(),
+    filterCollegeId ? db.collection('coupons').where('collegeId', '==', filterCollegeId).get() : db.collection('coupons').get(),
+    filterCollegeId ? db.collection('auditLogs').where('collegeId', '==', filterCollegeId).get() : db.collection('auditLogs').get(),
+  ]);
+
+  const colleges = colSnap.docs.map((d) => d.data()).filter((c) => superMode || c.id === req.profile.collegeId);
+  const orders = ordSnap.docs.map((d) => d.data()).sort((a, b) => (b.createdAt || '').localeCompare(a.createdAt || ''));
+  const gmv = orders.filter((o) => !['cancelled', 'rejected'].includes(o.status)).reduce((s, o) => s + Number(o.totalAmount || 0), 0);
+  const platformRevenue = orders.filter((o) => o.status === 'delivered').reduce((s, o) => s + Number(o.platformRevenueAmount || 0), 0);
+
+  res.json({
+    scope: superMode ? 'super_admin' : 'college_admin',
+    activeCollegeId: filterCollegeId || 'all',
+    metrics: {
+      collegesCount: colleges.length,
+      totalUsers: userSnap.size,
+      pendingUsers: userSnap.docs.filter((d) => d.data().verificationStatus === 'pending').length,
+      vendorsCount: vendSnap.size,
+      pendingVendors: vendSnap.docs.filter((d) => d.data().verificationStatus === 'pending').length,
+      ridersCount: ridSnap.size,
+      onlineRiders: ridSnap.docs.filter((d) => d.data().isOnline && !d.data().isPaused).length,
+      ordersCount: orders.length,
+      activeOrders: orders.filter((o) => !['delivered', 'cancelled', 'rejected'].includes(o.status)).length,
+      gmv,
+      platformRevenue,
+      openTickets: tktSnap.docs.filter((d) => d.data().status !== 'resolved').length,
+      pendingPayouts: paySnap.docs.filter((d) => d.data().status === 'requested').length,
+    },
+    colleges,
+    users: userSnap.docs.map((d) => d.data()).slice(0, 100),
+    vendors: vendSnap.docs.map((d) => d.data()),
+    riders: ridSnap.docs.map((d) => d.data()),
+    orders: orders.slice(0, 80),
+    payouts: paySnap.docs.map((d) => d.data()).sort((a, b) => (b.requestedAt || '').localeCompare(a.requestedAt || '')),
+    tickets: tktSnap.docs.map((d) => d.data()).sort((a, b) => (b.createdAt || '').localeCompare(a.createdAt || '')),
+    locations: locSnap.docs.map((d) => d.data()),
+    coupons: cpnSnap.docs.map((d) => d.data()),
+    auditLogs: audSnap.docs.map((d) => d.data()).sort((a, b) => (b.createdAt || '').localeCompare(a.createdAt || '')).slice(0, 80),
+  });
+});
+
+app.post('/api/admin/colleges', requireAuth, async (req, res) => {
+  if (!isSuperAdmin(req.profile)) {
+    return res.status(403).json({ error: 'Only Super Admin can register new college tenants.' });
+  }
+  const name = safeStr(req.body.name, 140);
+  if (!name) return res.status(400).json({ error: 'College name is required.' });
+  const slug = sanitizeSlug(req.body.slug || name);
+  if (!slug) return res.status(400).json({ error: 'Invalid college slug.' });
+  const exists = await db.collection('colleges').doc(slug).get();
+  if (exists.exists) return res.status(409).json({ error: `College "${slug}" already exists.` });
+
+  const ts = nowIso();
+  const college = {
+    id: slug,
+    name,
+    shortName: safeStr(req.body.shortName || name.slice(0, 20), 40),
+    slug,
+    city: safeStr(req.body.city, 80),
+    state: safeStr(req.body.state, 80),
+    logoUrl: safeStr(req.body.logoUrl, 500),
+    bannerUrl: safeStr(req.body.bannerUrl, 500) || '/images/hero-cafe.jpg',
+    brandPrimary: safeStr(req.body.brandPrimary || '#FF5B22', 20),
+    brandSecondary: safeStr(req.body.brandSecondary || '#0F172A', 20),
+    idFormatRegex: safeStr(req.body.idFormatRegex || '^[A-Z0-9-]{5,18}$', 120),
+    idExample: safeStr(req.body.idExample || 'STU2026001', 60),
+    facultyIdFormatRegex: safeStr(req.body.facultyIdFormatRegex || '^[A-Z0-9-]{4,18}$', 120),
+    facultyIdExample: safeStr(req.body.facultyIdExample || 'FAC1001', 60),
+    emailDomains: String(req.body.emailDomains || '')
+      .split(',')
+      .map((s) => s.trim().toLowerCase())
+      .filter(Boolean),
+    status: 'active',
+    operatingHours: safeStr(req.body.operatingHours || '8:00 AM – 10:30 PM', 80),
+    codEnabled: safeBool(req.body.codEnabled, true),
+    deliveryFeeBase: safeNum(req.body.deliveryFeeBase, 0, 200, 20),
+    deliveryFeePerKm: safeNum(req.body.deliveryFeePerKm, 0, 50, 7),
+    serviceFeeFlat: safeNum(req.body.serviceFeeFlat, 0, 50, 5),
+    commissionRatePct: safeNum(req.body.commissionRatePct, 0, 40, 12),
+    subscriptionPlan: ['starter', 'growth', 'enterprise'].includes(req.body.subscriptionPlan)
+      ? req.body.subscriptionPlan
+      : 'starter',
+    studentDiscountPct: safeNum(req.body.studentDiscountPct, 0, 50, 5),
+    facultyDiscountPct: safeNum(req.body.facultyDiscountPct, 0, 50, 5),
+    facultyFreeDelivery: safeBool(req.body.facultyFreeDelivery, false),
+    deliveryZones: String(req.body.deliveryZones || 'Main Campus, Hostel Block A, Academic Block')
+      .split(',')
+      .map((s) => s.trim())
+      .filter(Boolean),
+    createdAt: ts,
+    updatedAt: ts,
+  };
+  await db.collection('colleges').doc(slug).set(college);
+  await writeAudit({
+    collegeId: slug,
+    actor: { uid: req.authUser.uid, email: req.authUser.email, role: 'super_admin' },
+    action: 'COLLEGE_REGISTERED',
+    resourceType: 'college',
+    resourceId: slug,
+    details: `${name} (${college.city}, ${college.state}) · ${college.subscriptionPlan}`,
+  });
+  res.status(201).json({ college });
+});
+
+app.put('/api/admin/colleges/:id', requireAuth, async (req, res) => {
+  const cid = safeStr(req.params.id, 64);
+  if (!isCollegeAdminOf(req.profile, cid)) {
+    return res.status(403).json({ error: 'Not authorized to modify this college.' });
+  }
+  const ref = db.collection('colleges').doc(cid);
+  const snap = await ref.get();
+  if (!snap.exists) return res.status(404).json({ error: 'College not found.' });
+  const c = snap.data();
+
+  const updates = {
+    name: safeStr(req.body.name ?? c.name, 140),
+    shortName: safeStr(req.body.shortName ?? c.shortName, 40),
+    brandPrimary: safeStr(req.body.brandPrimary ?? c.brandPrimary, 20),
+    operatingHours: safeStr(req.body.operatingHours ?? c.operatingHours, 80),
+    codEnabled: safeBool(req.body.codEnabled, c.codEnabled),
+    deliveryFeeBase: safeNum(req.body.deliveryFeeBase ?? c.deliveryFeeBase, 0, 200, c.deliveryFeeBase),
+    serviceFeeFlat: safeNum(req.body.serviceFeeFlat ?? c.serviceFeeFlat, 0, 50, c.serviceFeeFlat),
+    studentDiscountPct: safeNum(req.body.studentDiscountPct ?? c.studentDiscountPct, 0, 50, c.studentDiscountPct),
+    facultyDiscountPct: safeNum(req.body.facultyDiscountPct ?? c.facultyDiscountPct, 0, 50, c.facultyDiscountPct),
+    facultyFreeDelivery: safeBool(req.body.facultyFreeDelivery, c.facultyFreeDelivery),
+    updatedAt: nowIso(),
+  };
+  if (isSuperAdmin(req.profile)) {
+    if (['active', 'pending', 'suspended'].includes(req.body.status)) updates.status = req.body.status;
+    if (['starter', 'growth', 'enterprise'].includes(req.body.subscriptionPlan)) updates.subscriptionPlan = req.body.subscriptionPlan;
+    if (req.body.commissionRatePct !== undefined) updates.commissionRatePct = safeNum(req.body.commissionRatePct, 0, 40, c.commissionRatePct);
+  }
+  await ref.update(updates);
+  await writeAudit({
+    collegeId: cid,
+    actor: { uid: req.authUser.uid, email: req.authUser.email, role: req.profile.role },
+    action: 'COLLEGE_UPDATED',
+    resourceType: 'college',
+    resourceId: cid,
+    details: Object.keys(updates).join(', '),
+  });
+  res.json({ college: { ...c, ...updates } });
+});
+
+app.post('/api/admin/colleges/:id/admins', requireAuth, async (req, res) => {
+  if (!isSuperAdmin(req.profile)) {
+    return res.status(403).json({ error: 'Only Super Admin can assign College Admin emails.' });
+  }
+  const cid = safeStr(req.params.id, 64);
+  const email = safeStr(req.body.email, 160).toLowerCase();
+  const action = req.body.action === 'remove' ? 'remove' : 'add';
+  if (!email || !email.includes('@')) {
+    return res.status(400).json({ error: 'Please enter a valid email address.' });
+  }
+  const ref = db.collection('colleges').doc(cid);
+  const snap = await ref.get();
+  if (!snap.exists) return res.status(404).json({ error: 'College not found.' });
+  const current = new Set(Array.isArray(snap.data().adminEmails) ? snap.data().adminEmails : []);
+  if (action === 'add') current.add(email);
+  else if (email !== SUPER_ADMIN_EMAIL) current.delete(email);
+  const adminEmails = [...current];
+  await ref.update({ adminEmails, updatedAt: nowIso() });
+  await writeAudit({
+    collegeId: cid,
+    actor: { uid: req.authUser.uid, email: req.authUser.email, role: 'super_admin' },
+    action: action === 'add' ? 'COLLEGE_ADMIN_ADDED' : 'COLLEGE_ADMIN_REMOVED',
+    resourceType: 'college',
+    resourceId: cid,
+    details: `${email} (${action})`,
+  });
+  res.json({ adminEmails });
+});
+
+app.post('/api/admin/users/:uid/verify', requireAuth, async (req, res) => {
+  const targetUid = safeStr(req.params.uid, 128);
+  const nextStatus = safeStr(req.body.status, 24);
+  if (!['verified', 'rejected', 'suspended', 'pending'].includes(nextStatus)) {
+    return res.status(400).json({ error: 'Invalid verification status.' });
+  }
+  const uRef = db.collection('userProfiles').doc(targetUid);
+  const uSnap = await uRef.get();
+  if (!uSnap.exists) return res.status(404).json({ error: 'User not found.' });
+  const target = uSnap.data();
+  if (!isCollegeAdminOf(req.profile, target.collegeId)) {
+    return res.status(403).json({ error: 'Cross-college verification denied.', code: 'TENANT_VIOLATION' });
+  }
+  const updates = {
+    verificationStatus: nextStatus,
+    rejectionReason: safeStr(req.body.reason, 240),
+    updatedAt: nowIso(),
+  };
+  if (isSuperAdmin(req.profile) && ['student', 'faculty', 'delivery_partner', 'vendor', 'college_admin'].includes(req.body.role)) {
+    updates.role = req.body.role;
+  }
+  await uRef.update(updates);
+  if (target.role === 'delivery_partner' || updates.role === 'delivery_partner') {
+    const rRef = db.collection('riders').doc(targetUid);
+    if ((await rRef.get()).exists) {
+      await rRef.update({ verificationStatus: nextStatus, updatedAt: nowIso() });
+    }
+  }
+  await notifyUser({
+    collegeId: target.collegeId,
+    recipientId: targetUid,
+    role: target.role,
+    title: `Account ${nextStatus === 'verified' ? 'Verified!' : nextStatus.toUpperCase()}`,
+    body: nextStatus === 'verified' ? 'You now have full verified campus access.' : (updates.rejectionReason || `Status changed to ${nextStatus}.`),
+    type: 'verification',
+  });
+  await writeAudit({
+    collegeId: target.collegeId,
+    actor: { uid: req.authUser.uid, email: req.authUser.email, role: req.profile.role },
+    action: 'USER_VERIFICATION_UPDATED',
+    resourceType: 'userProfile',
+    resourceId: targetUid,
+    details: `${target.collegeIdNumber} -> ${nextStatus}`,
+  });
+  res.json({ ok: true });
+});
+
+app.post('/api/admin/vendors/:id/verify', requireAuth, async (req, res) => {
+  const vid = safeStr(req.params.id, 64);
+  const nextStatus = safeStr(req.body.status, 24);
+  if (!['approved', 'rejected', 'suspended', 'pending'].includes(nextStatus)) {
+    return res.status(400).json({ error: 'Invalid vendor status.' });
+  }
+  const vRef = db.collection('vendors').doc(vid);
+  const vSnap = await vRef.get();
+  if (!vSnap.exists) return res.status(404).json({ error: 'Vendor not found.' });
+  const v = vSnap.data();
+  if (!isCollegeAdminOf(req.profile, v.collegeId)) {
+    return res.status(403).json({ error: 'Cross-college vendor action denied.', code: 'TENANT_VIOLATION' });
+  }
+  await vRef.update({ verificationStatus: nextStatus, updatedAt: nowIso() });
+  await notifyUser({
+    collegeId: v.collegeId,
+    recipientId: v.ownerId,
+    role: 'vendor',
+    title: `Store ${nextStatus.toUpperCase()}`,
+    body: `${v.name} status is now ${nextStatus}.`,
+    type: 'verification',
+  });
+  await writeAudit({
+    collegeId: v.collegeId,
+    actor: { uid: req.authUser.uid, email: req.authUser.email, role: req.profile.role },
+    action: 'VENDOR_VERIFICATION_UPDATED',
+    resourceType: 'vendor',
+    resourceId: vid,
+    details: `${v.name} -> ${nextStatus}`,
+  });
+  res.json({ ok: true });
+});
+
+app.post('/api/admin/locations', requireAuth, async (req, res) => {
+  const collegeId = isSuperAdmin(req.profile) ? safeStr(req.body.collegeId, 64) : req.profile?.collegeId;
+  if (!isCollegeAdminOf(req.profile, collegeId)) return res.status(403).json({ error: 'Admin access required.' });
+  const id = genId('loc');
+  const doc = {
+    id,
+    collegeId,
+    type: ['hostel', 'academic_building', 'department', 'pickup_point'].includes(req.body.type) ? req.body.type : 'hostel',
+    name: safeStr(req.body.name, 120),
+    blocks: String(req.body.blocks || 'Block A').split(',').map((s) => s.trim()).filter(Boolean),
+    floors: String(req.body.floors || 'Ground, 1st, 2nd').split(',').map((s) => s.trim()).filter(Boolean),
+    zone: safeStr(req.body.zone || 'Central Campus', 60),
+    isActive: true,
+  };
+  await db.collection('campusLocations').doc(id).set(doc);
+  res.status(201).json({ location: doc });
+});
+
+app.post('/api/admin/coupons', requireAuth, async (req, res) => {
+  const collegeId = isSuperAdmin(req.profile) ? safeStr(req.body.collegeId, 64) : req.profile?.collegeId;
+  if (!isCollegeAdminOf(req.profile, collegeId)) return res.status(403).json({ error: 'Admin access required.' });
+  const code = safeStr(req.body.code, 40).toUpperCase().replace(/[^A-Z0-9]/g, '');
+  if (!code) return res.status(400).json({ error: 'Valid alphanumeric coupon code required.' });
+  const id = genId('cpn');
+  const doc = {
+    id,
+    collegeId,
+    code,
+    title: safeStr(req.body.title || code, 120),
+    description: safeStr(req.body.description, 240),
+    discountType: req.body.discountType === 'percent' ? 'percent' : 'flat',
+    discountValue: safeNum(req.body.discountValue, 1, 500, 30),
+    maxDiscount: safeNum(req.body.maxDiscount, 1, 1000, 75),
+    minOrder: safeNum(req.body.minOrder, 0, 5000, 99),
+    audience: ['all', 'student', 'faculty'].includes(req.body.audience) ? req.body.audience : 'all',
+    usageLimit: safeNum(req.body.usageLimit, 1, 100_000, 500),
+    usedCount: 0,
+    isActive: true,
+  };
+  await db.collection('coupons').doc(id).set(doc);
+  res.status(201).json({ coupon: doc });
+});
+
+app.post('/api/admin/payouts/:id/process', requireAuth, async (req, res) => {
+  const pid = safeStr(req.params.id, 64);
+  const pRef = db.collection('payouts').doc(pid);
+  const pSnap = await pRef.get();
+  if (!pSnap.exists) return res.status(404).json({ error: 'Payout not found.' });
+  const p = pSnap.data();
+  if (!isCollegeAdminOf(req.profile, p.collegeId)) {
+    return res.status(403).json({ error: 'Cross-college payout access denied.' });
+  }
+  const status = safeStr(req.body.status, 24);
+  const referenceId = safeStr(req.body.referenceId, 80);
+  if (!['processing', 'completed', 'failed'].includes(status)) {
+    return res.status(400).json({ error: 'Invalid payout status.' });
+  }
+  if (status === 'completed' && !referenceId) {
+    return res.status(400).json({ error: 'Payment transfer reference ID is required before marking completed.' });
+  }
+  const ts = nowIso();
+  await pRef.update({ status, referenceId, processedAt: ts, processedBy: req.authUser.email });
+  if (status === 'completed' && p.partyType === 'rider') {
+    await db.collection('riders').doc(p.partyId).update({
+      pendingPayout: FieldValue.increment(-Number(p.amount || 0)),
+    }).catch(() => {});
+  }
+  await recordLedger({
+    collegeId: p.collegeId,
+    partyId: p.partyId,
+    partyType: p.partyType,
+    entryType: `payout_${status}`,
+    amount: p.amount,
+    status,
+    note: `Ref: ${referenceId || 'pending'}`,
+  });
+  await notifyUser({
+    collegeId: p.collegeId,
+    recipientId: p.partyId,
+    role: p.partyType,
+    title: `Payout ${status.toUpperCase()} · ₹${p.amount}`,
+    body: referenceId ? `Reference: ${referenceId}` : `Status updated to ${status}.`,
+    type: 'payout',
+  });
+  res.json({ ok: true });
+});
+
+app.put('/api/admin/tickets/:id', requireAuth, async (req, res) => {
+  const tRef = db.collection('supportTickets').doc(safeStr(req.params.id, 64));
+  const tSnap = await tRef.get();
+  if (!tSnap.exists) return res.status(404).json({ error: 'Ticket not found.' });
+  const t = tSnap.data();
+  if (!isCollegeAdminOf(req.profile, t.collegeId)) {
+    return res.status(403).json({ error: 'Cross-college ticket access denied.' });
+  }
+  const status = ['open', 'in_progress', 'resolved'].includes(req.body.status) ? req.body.status : t.status;
+  await tRef.update({ status, resolution: safeStr(req.body.resolution, 500), updatedAt: nowIso() });
+  res.json({ ok: true });
+});
+
+// ==========================================
+// INTERACTIVE API DOCUMENTATION (/api/docs)
+// ==========================================
+app.get('/api/openapi.json', (_req, res) => {
+  res.json({
+    openapi: '3.1.0',
+    info: { title: 'CampusKart Multi-College API', version: '1.0.0', description: 'Centralized multi-tenant REST & real-time API for Customer, Delivery Partner, Vendor, and Admin applications.' },
+    paths: {
+      '/api/health': { get: { summary: 'Health check & integration status' } },
+      '/api/colleges': { get: { summary: 'Search & list registered colleges' } },
+      '/api/colleges/{id}/bootstrap': { get: { summary: 'Fetch isolated college config, locations, vendors, products & coupons' } },
+      '/api/auth/onboard': { post: { summary: 'Submit College/Faculty/Rider ID for verification (Firebase Auth required)' } },
+      '/api/orders/quote': { post: { summary: 'Server-side pricing, coupon & student/faculty discount quote' } },
+      '/api/orders': { post: { summary: 'Create idempotent order with payment sandbox & OTP generation' }, get: { summary: 'Role/tenant-scoped order list' } },
+      '/api/orders/{id}/cancel': { post: { summary: 'Cancel order & create sandbox refund ledger entry' } },
+      '/api/vendor/register': { post: { summary: 'Register campus vendor (pending admin approval)' } },
+      '/api/vendor/dashboard': { get: { summary: 'Vendor sales, peak hours, best sellers & orders' } },
+      '/api/vendor/orders/{id}/action': { post: { summary: 'accept | reject | preparing | ready_for_pickup | request_rider' } },
+      '/api/vendor/products': { post: { summary: 'Create menu item / SKU' } },
+      '/api/rider/dashboard': { get: { summary: 'Rider earnings, dispatch offers & active deliveries' } },
+      '/api/rider/availability': { put: { summary: 'Go Online / Offline / Pause duty' } },
+      '/api/dispatch/{reqId}/accept': { post: { summary: 'Atomic transactional delivery job acceptance' } },
+      '/api/rider/orders/{id}/pickup': { post: { summary: 'Confirm vendor pickup using 4-digit Pickup OTP' } },
+      '/api/rider/orders/{id}/deliver': { post: { summary: 'Complete delivery using 4-digit Delivery OTP & credit ledger' } },
+      '/api/admin/overview': { get: { summary: 'Super Admin platform analytics or College Admin tenant overview' } },
+      '/api/admin/colleges': { post: { summary: 'Register new college tenant (Super Admin)' } },
+      '/api/admin/users/{uid}/verify': { post: { summary: 'Approve, reject or suspend student/faculty/rider' } },
+      '/api/admin/vendors/{id}/verify': { post: { summary: 'Approve, reject or suspend vendor' } },
+      '/api/admin/payouts/{id}/process': { post: { summary: 'Admin-controlled payout reconciliation' } },
+      '/api/tickets': { post: { summary: 'Create support or critical SOS safety ticket' }, get: { summary: 'List scoped tickets' } },
+    },
+  });
+});
+
+app.get('/api/docs', (_req, res) => {
+  res.type('html').send(`<!doctype html><html><head><title>CampusKart API Docs</title><meta name="viewport" content="width=device-width,initial-scale=1"><style>body{font-family:system-ui,sans-serif;max-width:920px;margin:40px auto;padding:0 20px;background:#0f172a;color:#e2e8f0}h1{color:#ff6b2c}pre{background:#1e293b;padding:16px;border-radius:12px;overflow:auto;font-size:13px}a{color:#38bdf8}.badge{background:#1e293b;border:1px solid #334155;padding:4px 10px;border-radius:99px;font-size:12px;margin-right:6px}</style></head><body><h1>CampusKart Centralized API</h1><p><span class="badge">v1.0.0</span><span class="badge">Multi-Tenant Isolation</span><span class="badge">Firebase Auth Verified</span><span class="badge">Payment Sandbox</span></p><p>Raw OpenAPI spec: <a href="/api/openapi.json">/api/openapi.json</a> · Back to <a href="/">CampusKart Hub</a></p><div id="out">Loading endpoints...</div><script>fetch('/api/openapi.json').then(r=>r.json()).then(d=>{document.getElementById('out').innerHTML=Object.entries(d.paths).map(([p,m])=>'<pre><b>'+p+'</b>\n'+Object.entries(m).map(([k,v])=>k.toUpperCase()+' — '+v.summary).join('\n')+'</pre>').join('')})</script></body></html>`);
+});
+
+// Unknown API routes return JSON 404
+app.use('/api/*', (_req, res) => {
+  res.status(404).json({ error: 'API endpoint not found.' });
+});
+
+// Direct signed Android APK downloads (Customer, Rider, Vendor)
+const ALLOWED_APKS = new Set([
+  'CampusKart-Customer.apk',
+  'CampusKart-Rider.apk',
+  'CampusKart-Vendor.apk',
+]);
+app.get('/downloads/:file', (req, res, next) => {
+  const file = path.basename(String(req.params.file || ''));
+  if (!ALLOWED_APKS.has(file)) return res.status(404).send('APK not found');
+  const apkPath = path.join(__dirname, 'dist', 'downloads', file);
+  if (!fs.existsSync(apkPath)) return res.status(404).send('APK file missing');
+  res.setHeader('Content-Type', 'application/vnd.android.package-archive');
+  res.setHeader('Content-Disposition', `attachment; filename="${file}"`);
+  res.sendFile(apkPath);
+});
+
+// Serve built frontend SPA for /, /app, /rider, /vendor, /admin, /downloads
+const distDir = path.join(__dirname, 'dist');
+if (fs.existsSync(distDir)) {
+  app.use(express.static(distDir, { maxAge: '1h', index: false }));
+  app.get('*', (_req, res) => {
+    res.sendFile(path.join(distDir, 'index.html'));
+  });
+} else {
+  app.get('/', (_req, res) => {
+    res.send('CampusKart API is running. Run "npm run build" to serve the web apps.');
+  });
+}
+
+// Global error handler
+app.use((err, _req, res, _next) => {
+  console.error('Unhandled API error:', err);
+  res.status(500).json({ error: 'Internal server error.' });
+});
+
+app.listen(PORT, HOST, () => {
+  console.log(`CampusKart server listening at http://localhost:${PORT}`);
+  ensureSeeded().catch(() => {});
+});

@@ -1,0 +1,359 @@
+{
+  "entities": {
+    "College": {
+      "title": "College",
+      "description": "Registered university/college tenant with isolated branding, ID rules, and delivery policies.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "maxLength": 64 },
+        "name": { "type": "string", "maxLength": 140 },
+        "shortName": { "type": "string", "maxLength": 40 },
+        "slug": { "type": "string", "maxLength": 64, "pattern": "^[a-z0-9-]+$" },
+        "city": { "type": "string", "maxLength": 80 },
+        "state": { "type": "string", "maxLength": 80 },
+        "logoUrl": { "type": "string", "maxLength": 500 },
+        "bannerUrl": { "type": "string", "maxLength": 500 },
+        "brandPrimary": { "type": "string", "maxLength": 20 },
+        "brandSecondary": { "type": "string", "maxLength": 20 },
+        "idFormatRegex": { "type": "string", "maxLength": 120 },
+        "idExample": { "type": "string", "maxLength": 60 },
+        "facultyIdFormatRegex": { "type": "string", "maxLength": 120 },
+        "facultyIdExample": { "type": "string", "maxLength": 60 },
+        "emailDomains": { "type": "array" },
+        "status": { "type": "string", "maxLength": 20 },
+        "operatingHours": { "type": "string", "maxLength": 80 },
+        "codEnabled": { "type": "boolean" },
+        "deliveryFeeBase": { "type": "number" },
+        "deliveryFeePerKm": { "type": "number" },
+        "serviceFeeFlat": { "type": "number" },
+        "commissionRatePct": { "type": "number" },
+        "subscriptionPlan": { "type": "string", "maxLength": 30 },
+        "studentDiscountPct": { "type": "number" },
+        "facultyDiscountPct": { "type": "number" },
+        "facultyFreeDelivery": { "type": "boolean" },
+        "deliveryZones": { "type": "array" },
+        "createdAt": { "type": "string" },
+        "updatedAt": { "type": "string" }
+      },
+      "required": ["id", "name", "slug", "status"]
+    },
+    "CampusLocation": {
+      "title": "CampusLocation",
+      "description": "Hostels, blocks, academic buildings, departments, and pickup/drop points per college.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "maxLength": 64 },
+        "collegeId": { "type": "string", "maxLength": 64 },
+        "type": { "type": "string", "maxLength": 30 },
+        "name": { "type": "string", "maxLength": 120 },
+        "blocks": { "type": "array" },
+        "floors": { "type": "array" },
+        "zone": { "type": "string", "maxLength": 60 },
+        "isActive": { "type": "boolean" }
+      },
+      "required": ["id", "collegeId", "type", "name"]
+    },
+    "UserProfile": {
+      "title": "UserProfile",
+      "description": "Authenticated user profile scoped to a college tenant and role.",
+      "type": "object",
+      "properties": {
+        "uid": { "type": "string", "maxLength": 128 },
+        "email": { "type": "string", "maxLength": 160 },
+        "displayName": { "type": "string", "maxLength": 120 },
+        "photoURL": { "type": "string", "maxLength": 500 },
+        "collegeId": { "type": "string", "maxLength": 64 },
+        "role": { "type": "string", "maxLength": 30 },
+        "collegeIdNumber": { "type": "string", "maxLength": 60 },
+        "department": { "type": "string", "maxLength": 100 },
+        "phone": { "type": "string", "maxLength": 30 },
+        "verificationStatus": { "type": "string", "maxLength": 24 },
+        "rejectionReason": { "type": "string", "maxLength": 300 },
+        "savedAddresses": { "type": "array" },
+        "wishlist": { "type": "array" },
+        "favoriteVendors": { "type": "array" },
+        "emergencyContact": { "type": "string", "maxLength": 60 },
+        "deliveryMode": { "type": "string", "maxLength": 30 },
+        "createdAt": { "type": "string" },
+        "updatedAt": { "type": "string" }
+      },
+      "required": ["uid", "email", "collegeId", "role", "verificationStatus"]
+    },
+    "Vendor": {
+      "title": "Vendor",
+      "description": "Campus restaurant, food stall, grocery or stationery vendor.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "maxLength": 64 },
+        "collegeId": { "type": "string", "maxLength": 64 },
+        "ownerId": { "type": "string", "maxLength": 128 },
+        "name": { "type": "string", "maxLength": 120 },
+        "ownerName": { "type": "string", "maxLength": 120 },
+        "category": { "type": "string", "maxLength": 40 },
+        "description": { "type": "string", "maxLength": 500 },
+        "imageUrl": { "type": "string", "maxLength": 500 },
+        "zone": { "type": "string", "maxLength": 60 },
+        "shopAddress": { "type": "string", "maxLength": 200 },
+        "operatingHours": { "type": "string", "maxLength": 80 },
+        "isOpen": { "type": "boolean" },
+        "isFeatured": { "type": "boolean" },
+        "rating": { "type": "number" },
+        "avgPrepTimeMins": { "type": "number" },
+        "minOrderAmount": { "type": "number" },
+        "commissionRatePct": { "type": "number" },
+        "verificationStatus": { "type": "string", "maxLength": 24 },
+        "createdAt": { "type": "string" },
+        "updatedAt": { "type": "string" }
+      },
+      "required": ["id", "collegeId", "ownerId", "name", "category", "verificationStatus"]
+    },
+    "VendorSecret": {
+      "title": "VendorSecret",
+      "description": "Server-only vendor bank/UPI payout details and business verification metadata.",
+      "type": "object",
+      "properties": {
+        "vendorId": { "type": "string", "maxLength": 64 },
+        "collegeId": { "type": "string", "maxLength": 64 },
+        "upiHandle": { "type": "string", "maxLength": 100 },
+        "bankAccountName": { "type": "string", "maxLength": 120 },
+        "bankAccountLast4": { "type": "string", "maxLength": 10 },
+        "ifscCode": { "type": "string", "maxLength": 20 },
+        "fssaiOrLicenseRef": { "type": "string", "maxLength": 80 }
+      },
+      "required": ["vendorId", "collegeId"]
+    },
+    "Product": {
+      "title": "Product",
+      "description": "Menu item or shop SKU with student/faculty pricing, variants, and add-ons.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "maxLength": 64 },
+        "collegeId": { "type": "string", "maxLength": 64 },
+        "vendorId": { "type": "string", "maxLength": 64 },
+        "vendorOwnerId": { "type": "string", "maxLength": 128 },
+        "name": { "type": "string", "maxLength": 120 },
+        "description": { "type": "string", "maxLength": 400 },
+        "category": { "type": "string", "maxLength": 60 },
+        "imageUrl": { "type": "string", "maxLength": 500 },
+        "price": { "type": "number" },
+        "facultyPrice": { "type": "number" },
+        "discountPct": { "type": "number" },
+        "isVeg": { "type": "boolean" },
+        "inStock": { "type": "boolean" },
+        "stockQty": { "type": "number" },
+        "prepTimeMins": { "type": "number" },
+        "variants": { "type": "array" },
+        "addOns": { "type": "array" },
+        "isPopular": { "type": "boolean" },
+        "isPromoted": { "type": "boolean" }
+      },
+      "required": ["id", "collegeId", "vendorId", "name", "price", "inStock"]
+    },
+    "Coupon": {
+      "title": "Coupon",
+      "description": "College-specific discount coupon with student/faculty audience rules.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "maxLength": 64 },
+        "collegeId": { "type": "string", "maxLength": 64 },
+        "code": { "type": "string", "maxLength": 40 },
+        "title": { "type": "string", "maxLength": 120 },
+        "discountType": { "type": "string", "maxLength": 20 },
+        "discountValue": { "type": "number" },
+        "maxDiscount": { "type": "number" },
+        "minOrder": { "type": "number" },
+        "audience": { "type": "string", "maxLength": 20 },
+        "isActive": { "type": "boolean" }
+      },
+      "required": ["id", "collegeId", "code", "discountType", "discountValue"]
+    },
+    "Rider": {
+      "title": "Rider",
+      "description": "Delivery partner duty state, capacity, verification, and earnings summary.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "maxLength": 128 },
+        "collegeId": { "type": "string", "maxLength": 64 },
+        "fullName": { "type": "string", "maxLength": 120 },
+        "collegeIdNumber": { "type": "string", "maxLength": 60 },
+        "phone": { "type": "string", "maxLength": 30 },
+        "deliveryMode": { "type": "string", "maxLength": 30 },
+        "emergencyContact": { "type": "string", "maxLength": 60 },
+        "verificationStatus": { "type": "string", "maxLength": 24 },
+        "isOnline": { "type": "boolean" },
+        "isPaused": { "type": "boolean" },
+        "currentZone": { "type": "string", "maxLength": 60 },
+        "activeOrderCount": { "type": "number" },
+        "maxCapacity": { "type": "number" },
+        "completedDeliveries": { "type": "number" },
+        "todayEarnings": { "type": "number" },
+        "weeklyEarnings": { "type": "number" },
+        "monthlyEarnings": { "type": "number" },
+        "pendingPayout": { "type": "number" },
+        "totalEarnings": { "type": "number" }
+      },
+      "required": ["id", "collegeId", "fullName", "verificationStatus"]
+    },
+    "Order": {
+      "title": "Order",
+      "description": "Multi-party delivery order with strict tenant isolation and lifecycle history.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "maxLength": 64 },
+        "orderNumber": { "type": "string", "maxLength": 40 },
+        "collegeId": { "type": "string", "maxLength": 64 },
+        "customerId": { "type": "string", "maxLength": 128 },
+        "vendorId": { "type": "string", "maxLength": 64 },
+        "vendorOwnerId": { "type": "string", "maxLength": 128 },
+        "riderId": { "type": "string", "maxLength": 128 },
+        "status": { "type": "string", "maxLength": 30 },
+        "subtotal": { "type": "number" },
+        "discountAmount": { "type": "number" },
+        "deliveryFee": { "type": "number" },
+        "serviceFee": { "type": "number" },
+        "totalAmount": { "type": "number" },
+        "commissionAmount": { "type": "number" },
+        "riderFeeAmount": { "type": "number" },
+        "paymentMethod": { "type": "string", "maxLength": 30 },
+        "paymentStatus": { "type": "string", "maxLength": 30 },
+        "idempotencyKey": { "type": "string", "maxLength": 100 }
+      },
+      "required": ["id", "collegeId", "customerId", "vendorId", "status", "totalAmount"]
+    },
+    "OrderSecret": {
+      "title": "OrderSecret",
+      "description": "Server-only pickup/delivery OTPs and unmasked contact details.",
+      "type": "object",
+      "properties": {
+        "orderId": { "type": "string", "maxLength": 64 },
+        "collegeId": { "type": "string", "maxLength": 64 },
+        "pickupOtp": { "type": "string", "maxLength": 10 },
+        "deliveryOtp": { "type": "string", "maxLength": 10 }
+      },
+      "required": ["orderId", "collegeId", "pickupOtp", "deliveryOtp"]
+    },
+    "DispatchRequest": {
+      "title": "DispatchRequest",
+      "description": "Intelligent dispatch offer sent to an eligible online rider.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "maxLength": 64 },
+        "collegeId": { "type": "string", "maxLength": 64 },
+        "orderId": { "type": "string", "maxLength": 64 },
+        "riderId": { "type": "string", "maxLength": 128 },
+        "status": { "type": "string", "maxLength": 24 },
+        "payoutAmount": { "type": "number" },
+        "score": { "type": "number" }
+      },
+      "required": ["id", "collegeId", "orderId", "riderId", "status"]
+    },
+    "Notification": {
+      "title": "Notification",
+      "description": "Real-time in-app notification for customer, rider, vendor, or admin.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "maxLength": 64 },
+        "collegeId": { "type": "string", "maxLength": 64 },
+        "recipientId": { "type": "string", "maxLength": 128 },
+        "title": { "type": "string", "maxLength": 140 },
+        "body": { "type": "string", "maxLength": 500 },
+        "isRead": { "type": "boolean" }
+      },
+      "required": ["id", "recipientId", "title", "isRead"]
+    },
+    "LedgerEntry": {
+      "title": "LedgerEntry",
+      "description": "Immutable financial transaction ledger entry for commissions, earnings, refunds, and payouts.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "maxLength": 64 },
+        "collegeId": { "type": "string", "maxLength": 64 },
+        "orderId": { "type": "string", "maxLength": 64 },
+        "partyId": { "type": "string", "maxLength": 128 },
+        "partyType": { "type": "string", "maxLength": 24 },
+        "entryType": { "type": "string", "maxLength": 40 },
+        "amount": { "type": "number" },
+        "status": { "type": "string", "maxLength": 24 }
+      },
+      "required": ["id", "collegeId", "partyId", "entryType", "amount"]
+    },
+    "Payout": {
+      "title": "Payout",
+      "description": "Admin-controlled payout request and reconciliation record.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "maxLength": 64 },
+        "collegeId": { "type": "string", "maxLength": 64 },
+        "partyId": { "type": "string", "maxLength": 128 },
+        "partyType": { "type": "string", "maxLength": 24 },
+        "amount": { "type": "number" },
+        "status": { "type": "string", "maxLength": 24 }
+      },
+      "required": ["id", "collegeId", "partyId", "amount", "status"]
+    },
+    "SupportTicket": {
+      "title": "SupportTicket",
+      "description": "Customer, rider SOS, vendor, or college issue ticket.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "maxLength": 64 },
+        "collegeId": { "type": "string", "maxLength": 64 },
+        "ownerId": { "type": "string", "maxLength": 128 },
+        "category": { "type": "string", "maxLength": 40 },
+        "priority": { "type": "string", "maxLength": 20 },
+        "subject": { "type": "string", "maxLength": 140 },
+        "description": { "type": "string", "maxLength": 1000 },
+        "status": { "type": "string", "maxLength": 24 }
+      },
+      "required": ["id", "collegeId", "ownerId", "category", "status"]
+    },
+    "AuditLog": {
+      "title": "AuditLog",
+      "description": "Immutable security and administrative audit trail.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "maxLength": 64 },
+        "collegeId": { "type": "string", "maxLength": 64 },
+        "actorUid": { "type": "string", "maxLength": 128 },
+        "action": { "type": "string", "maxLength": 80 },
+        "resourceType": { "type": "string", "maxLength": 40 },
+        "resourceId": { "type": "string", "maxLength": 100 }
+      },
+      "required": ["id", "actorUid", "action"]
+    },
+    "PlatformConfig": {
+      "title": "PlatformConfig",
+      "description": "Global platform configuration, subscription plans, and default commissions.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "maxLength": 64 },
+        "defaultCommissionPct": { "type": "number" },
+        "defaultDeliveryFeeBase": { "type": "number" },
+        "defaultServiceFee": { "type": "number" },
+        "paymentGatewayMode": { "type": "string", "maxLength": 30 },
+        "pushNotificationsConfigured": { "type": "boolean" },
+        "subscriptionPlans": { "type": "array" }
+      },
+      "required": ["id"]
+    }
+  },
+  "firestore": {
+    "/colleges/{collegeId}": { "schema": "College", "description": "Registered college tenants" },
+    "/campusLocations/{locationId}": { "schema": "CampusLocation", "description": "Campus hostels, buildings, and drop points" },
+    "/userProfiles/{uid}": { "schema": "UserProfile", "description": "Authenticated user profiles with tenant and role" },
+    "/vendors/{vendorId}": { "schema": "Vendor", "description": "Public vendor storefronts per college" },
+    "/vendorSecrets/{vendorId}": { "schema": "VendorSecret", "description": "Server-only vendor bank/UPI payout secrets" },
+    "/products/{productId}": { "schema": "Product", "description": "Vendor product catalog per college" },
+    "/coupons/{couponId}": { "schema": "Coupon", "description": "College offers and coupons" },
+    "/riders/{riderId}": { "schema": "Rider", "description": "Delivery partner status and earnings" },
+    "/orders/{orderId}": { "schema": "Order", "description": "Orders scoped by college, customer, vendor, and rider" },
+    "/orderSecrets/{orderId}": { "schema": "OrderSecret", "description": "Server-only order OTPs and private contact info" },
+    "/dispatchRequests/{reqId}": { "schema": "DispatchRequest", "description": "Dispatch offers to eligible riders" },
+    "/notifications/{notifId}": { "schema": "Notification", "description": "In-app notifications per user" },
+    "/ledgerEntries/{entryId}": { "schema": "LedgerEntry", "description": "Immutable financial ledger records" },
+    "/payouts/{payoutId}": { "schema": "Payout", "description": "Admin-controlled payout reconciliations" },
+    "/supportTickets/{ticketId}": { "schema": "SupportTicket", "description": "Support and SOS tickets" },
+    "/auditLogs/{logId}": { "schema": "AuditLog", "description": "Immutable security and admin audit logs" },
+    "/platformConfig/{docId}": { "schema": "PlatformConfig", "description": "Global platform settings" }
+  }
+}

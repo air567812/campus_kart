@@ -1,0 +1,667 @@
+import React, { useCallback, useEffect, useState } from 'react';
+import {
+  ShieldCheck,
+  Building2,
+  Users,
+  Store,
+  Bike,
+  Receipt,
+  Tag,
+  MapPin,
+  AlertTriangle,
+  Plus,
+  RefreshCw,
+  Check,
+  X,
+  FileText,
+  IndianRupee,
+} from 'lucide-react';
+import { apiRequest } from '../lib/api';
+import { signOutUser } from '../lib/firebase';
+import { formatINR, formatTimeAgo } from '../lib/format';
+import { useCampusKart } from '../lib/store';
+import { BrandMark, Button, Card, EcosystemNavBar, EmptyState, Modal, StatTile, StatusBadge, ThemeToggle } from '../components/ui';
+import type { AuditLog, CampusLocation, College, Coupon, Order, PayoutRecord, RiderProfile, SupportTicket, UserProfile, Vendor } from '../lib/types';
+
+export function AdminPortal() {
+  const { authUser, profile, openAuthModal, toast, refreshCatalog } = useCampusKart();
+  const [tab, setTab] = useState<'overview' | 'colleges' | 'verifications' | 'campus' | 'finance' | 'audit'>('overview');
+  const [filterCollegeId, setFilterCollegeId] = useState('');
+  const [data, setData] = useState<{
+    scope: 'super_admin' | 'college_admin';
+    metrics: any;
+    colleges: College[];
+    users: UserProfile[];
+    vendors: Vendor[];
+    riders: RiderProfile[];
+    orders: Order[];
+    payouts: PayoutRecord[];
+    tickets: SupportTicket[];
+    locations: CampusLocation[];
+    coupons: Coupon[];
+    auditLogs: AuditLog[];
+  } | null>(null);
+  const [error, setError] = useState('');
+  const [loading, setLoading] = useState(false);
+
+  // Modals
+  const [newCollegeModal, setNewCollegeModal] = useState(false);
+  const [colForm, setColForm] = useState({
+    name: '',
+    shortName: '',
+    city: '',
+    state: 'Gujarat',
+    brandPrimary: '#0EA5E9',
+    idExample: 'STU26CSE001',
+    facultyIdExample: 'FAC1001',
+    emailDomains: 'university.ac.in',
+    commissionRatePct: '12',
+    deliveryFeeBase: '20',
+    subscriptionPlan: 'growth',
+    codEnabled: true,
+    facultyFreeDelivery: true,
+  });
+
+  const [newLocModal, setNewLocModal] = useState(false);
+  const [locForm, setLocForm] = useState({ type: 'hostel', name: '', blocks: 'Block A, Block B', floors: 'Ground, 1st, 2nd', zone: 'Hostel Zone A' });
+  const [newCpnModal, setNewCpnModal] = useState(false);
+  const [cpnForm, setCpnForm] = useState({ code: '', title: '', discountType: 'flat', discountValue: '40', minOrder: '150', audience: 'all' });
+  const [payModal, setPayModal] = useState<PayoutRecord | null>(null);
+  const [payRef, setPayRef] = useState('');
+  const [adminEmailDraft, setAdminEmailDraft] = useState<Record<string, string>>({});
+
+  const loadOverview = useCallback(async () => {
+    if (!authUser) return;
+    setLoading(true);
+    setError('');
+    try {
+      const qs = filterCollegeId ? `?collegeId=${encodeURIComponent(filterCollegeId)}` : '';
+      const res = await apiRequest(`/api/admin/overview${qs}`);
+      setData(res);
+    } catch (err: any) {
+      setError(err?.message || 'Admin access required.');
+      setData(null);
+    } finally {
+      setLoading(false);
+    }
+  }, [authUser, filterCollegeId]);
+
+  useEffect(() => {
+    loadOverview();
+  }, [loadOverview]);
+
+  const handleCreateCollege = async (e: React.FormEvent) => {
+    e.preventDefault();
+    try {
+      await apiRequest('/api/admin/colleges', {
+        method: 'POST',
+        body: JSON.stringify({
+          ...colForm,
+          commissionRatePct: Number(colForm.commissionRatePct),
+          deliveryFeeBase: Number(colForm.deliveryFeeBase),
+        }),
+      });
+      setNewCollegeModal(false);
+      setColForm({ ...colForm, name: '', shortName: '', city: '' });
+      toast('New college tenant provisioned!', 'success');
+      await loadOverview();
+      await refreshCatalog();
+    } catch (err: any) {
+      toast('Could not create college', 'error', err?.message);
+    }
+  };
+
+  const handleToggleCollegeStatus = async (c: College) => {
+    try {
+      await apiRequest(`/api/admin/colleges/${c.id}`, {
+        method: 'PUT',
+        body: JSON.stringify({ status: c.status === 'active' ? 'suspended' : 'active' }),
+      });
+      toast(`${c.shortName} status updated`, 'info');
+      await loadOverview();
+      await refreshCatalog();
+    } catch (err: any) {
+      toast('Update failed', 'error', err?.message);
+    }
+  };
+
+  const verifyUser = async (uid: string, status: 'verified' | 'rejected' | 'suspended') => {
+    try {
+      await apiRequest(`/api/admin/users/${uid}/verify`, { method: 'POST', body: JSON.stringify({ status }) });
+      toast(`User marked ${status}`, 'success');
+      await loadOverview();
+    } catch (err: any) {
+      toast('Action failed', 'error', err?.message);
+    }
+  };
+
+  const verifyVendor = async (id: string, status: 'approved' | 'rejected' | 'suspended') => {
+    try {
+      await apiRequest(`/api/admin/vendors/${id}/verify`, { method: 'POST', body: JSON.stringify({ status }) });
+      toast(`Vendor marked ${status}`, 'success');
+      await loadOverview();
+      await refreshCatalog();
+    } catch (err: any) {
+      toast('Action failed', 'error', err?.message);
+    }
+  };
+
+  const handleAddLocation = async (e: React.FormEvent) => {
+    e.preventDefault();
+    try {
+      await apiRequest('/api/admin/locations', {
+        method: 'POST',
+        body: JSON.stringify({ ...locForm, collegeId: filterCollegeId || data?.colleges[0]?.id }),
+      });
+      setNewLocModal(false);
+      toast('Campus location added', 'success');
+      await loadOverview();
+      await refreshCatalog();
+    } catch (err: any) {
+      toast('Error adding location', 'error', err?.message);
+    }
+  };
+
+  const handleAddCoupon = async (e: React.FormEvent) => {
+    e.preventDefault();
+    try {
+      await apiRequest('/api/admin/coupons', {
+        method: 'POST',
+        body: JSON.stringify({
+          ...cpnForm,
+          collegeId: filterCollegeId || data?.colleges[0]?.id,
+          discountValue: Number(cpnForm.discountValue),
+          minOrder: Number(cpnForm.minOrder),
+        }),
+      });
+      setNewCpnModal(false);
+      toast('Coupon created', 'success');
+      await loadOverview();
+      await refreshCatalog();
+    } catch (err: any) {
+      toast('Error creating coupon', 'error', err?.message);
+    }
+  };
+
+  const handleProcessPayout = async (status: 'processing' | 'completed' | 'failed') => {
+    if (!payModal) return;
+    try {
+      await apiRequest(`/api/admin/payouts/${payModal.id}/process`, {
+        method: 'POST',
+        body: JSON.stringify({ status, referenceId: payRef.trim() }),
+      });
+      toast(`Payout marked ${status}`, 'success');
+      setPayModal(null);
+      setPayRef('');
+      await loadOverview();
+    } catch (err: any) {
+      toast('Could not update payout', 'error', err?.message);
+    }
+  };
+
+  const resolveTicket = async (id: string) => {
+    try {
+      await apiRequest(`/api/admin/tickets/${id}`, {
+        method: 'PUT',
+        body: JSON.stringify({ status: 'resolved', resolution: 'Resolved by administrator' }),
+      });
+      toast('Ticket resolved', 'success');
+      await loadOverview();
+    } catch (err: any) {
+      toast('Failed', 'error', err?.message);
+    }
+  };
+
+  const handleAssignAdminEmail = async (collegeId: string, email: string, action: 'add' | 'remove' = 'add') => {
+    const clean = email.trim().toLowerCase();
+    if (!clean) return;
+    try {
+      await apiRequest(`/api/admin/colleges/${collegeId}/admins`, {
+        method: 'POST',
+        body: JSON.stringify({ email: clean, action }),
+      });
+      toast(action === 'add' ? `Added ${clean} as College Admin` : `Removed ${clean}`, 'success');
+      await loadOverview();
+    } catch (err: any) {
+      toast('Could not update College Admin', 'error', err?.message);
+    }
+  };
+
+  return (
+    <div className="min-h-screen bg-slate-50 dark:bg-slate-950 pb-16 overflow-x-hidden">
+      <header className="sticky top-0 z-40 border-b border-slate-200 dark:border-slate-800 bg-white/90 dark:bg-slate-950/90 backdrop-blur-md">
+        <div className="max-w-7xl mx-auto px-3 sm:px-6 h-16 flex items-center justify-between gap-2">
+          <BrandMark size="sm" subtitle={data?.scope === 'super_admin' ? (filterCollegeId ? 'College Admin View' : 'Super & College Admin') : 'College Admin'} />
+          <EcosystemNavBar />
+          <div className="flex items-center gap-1.5 sm:gap-2 shrink-0">
+            <ThemeToggle />
+            {authUser && (
+              <Button size="sm" variant="outline" onClick={loadOverview} disabled={loading} aria-label="Refresh">
+                <RefreshCw className={`h-3.5 w-3.5 ${loading ? 'animate-spin' : ''}`} />
+              </Button>
+            )}
+          </div>
+        </div>
+      </header>
+
+      <main className="max-w-7xl mx-auto px-3 sm:px-6 pt-5 space-y-5">
+        {!authUser ? (
+          <EmptyState
+            icon={<ShieldCheck className="h-7 w-7 text-slate-700 dark:text-slate-200" />}
+            title="Administrator Sign-In Required"
+            desc="Sign in with your authorized Super Admin or College Admin Google account (arykothari@gmail.com is pre-authorized across all campuses) to manage verifications, vendors, coupons, orders & payouts."
+            action={<Button variant="secondary" onClick={() => openAuthModal('student')}>Sign in with Google</Button>}
+          />
+        ) : error ? (
+          <EmptyState
+            icon={<AlertTriangle className="h-7 w-7 text-amber-500" />}
+            title="Administrator Access Restricted"
+            desc={`${error} Signed in as ${authUser.email || 'unknown'} (role: ${profile?.role || 'not onboarded'}). Admin access requires arykothari@gmail.com or an assigned College Admin email.`}
+            action={
+              <div className="flex flex-wrap gap-2 justify-center">
+                <Button variant="secondary" onClick={() => openAuthModal('student')}>Switch Google Account</Button>
+                <Button variant="outline" onClick={async () => { await signOutUser(); loadOverview(); }}>Sign Out</Button>
+              </div>
+            }
+          />
+        ) : !data ? (
+          <div className="h-52 rounded-3xl bg-slate-200/70 dark:bg-slate-800 animate-pulse" />
+        ) : (
+          <>
+            {data.scope === 'super_admin' && (
+              <div className="flex flex-wrap items-center justify-between gap-3 rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 p-3">
+                <div className="text-xs font-semibold text-slate-600 dark:text-slate-300">
+                  Signed in as <strong>{authUser.email}</strong> — <span className="text-emerald-600 dark:text-emerald-400 font-bold">Super Admin &amp; College Admin</span>
+                </div>
+                <select
+                  value={filterCollegeId}
+                  onChange={(e) => setFilterCollegeId(e.target.value)}
+                  className="rounded-xl border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-800 px-3 py-1.5 text-xs font-bold"
+                >
+                  <option value="">All Colleges (HQ View)</option>
+                  {data.colleges.map((c) => <option key={c.id} value={c.id}>College Admin: {c.name}</option>)}
+                </select>
+              </div>
+            )}
+            {/* Navigation Tabs */}
+            <div className="flex gap-2 overflow-x-auto no-scrollbar pb-1">
+              {[
+                { id: 'overview' as const, label: 'Overview', icon: ShieldCheck },
+                { id: 'colleges' as const, label: `Colleges (${data.colleges.length})`, icon: Building2 },
+                { id: 'verifications' as const, label: `Approvals (${(data.metrics.pendingUsers || 0) + (data.metrics.pendingVendors || 0)})`, icon: Users },
+                { id: 'campus' as const, label: 'Locations & Coupons', icon: MapPin },
+                { id: 'finance' as const, label: `Orders & Payouts (${data.metrics.pendingPayouts || 0})`, icon: IndianRupee },
+                { id: 'audit' as const, label: 'Support & Audit', icon: FileText },
+              ].map((t) => {
+                const Icon = t.icon;
+                return (
+                  <button
+                    key={t.id}
+                    onClick={() => setTab(t.id)}
+                    className={`shrink-0 inline-flex items-center gap-1.5 rounded-2xl px-4 py-2 text-xs sm:text-sm font-bold cursor-pointer ${
+                      tab === t.id ? 'bg-slate-900 dark:bg-white text-white dark:text-slate-900 shadow-sm' : 'bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 text-slate-600 dark:text-slate-300'
+                    }`}
+                  >
+                    <Icon className="h-3.5 w-3.5" /> {t.label}
+                  </button>
+                );
+              })}
+            </div>
+
+            {tab === 'overview' && (
+              <div className="space-y-6">
+                <div className="grid grid-cols-2 lg:grid-cols-4 gap-3 sm:gap-4">
+                  <StatTile label="Colleges Active" value={data.metrics.collegesCount} sub={data.scope === 'super_admin' ? 'Ecosystem wide' : 'Isolated tenant'} icon={<Building2 className="h-5 w-5" />} tone="sky" />
+                  <StatTile label="Platform GMV" value={formatINR(data.metrics.gmv)} sub={`Revenue ${formatINR(data.metrics.platformRevenue)}`} icon={<IndianRupee className="h-5 w-5" />} tone="emerald" />
+                  <StatTile label="Total Orders" value={data.metrics.ordersCount} sub={`${data.metrics.activeOrders} active now`} icon={<Receipt className="h-5 w-5" />} tone="orange" />
+                  <StatTile label="Pending Approvals" value={(data.metrics.pendingUsers || 0) + (data.metrics.pendingVendors || 0)} sub={`${data.metrics.onlineRiders} riders online`} icon={<Users className="h-5 w-5" />} tone="amber" />
+                </div>
+
+                <Card className="p-5">
+                  <div className="flex items-center justify-between mb-3">
+                    <h3 className="font-extrabold">Recent Transactions &amp; Live Orders</h3>
+                    <span className="text-xs text-slate-500">Strict college-level isolation active</span>
+                  </div>
+                  <div className="overflow-x-auto">
+                    <table className="w-full text-xs text-left">
+                      <thead className="text-slate-400 border-b border-slate-100 dark:border-slate-800">
+                        <tr>
+                          <th className="py-2 pr-4">Order</th>
+                          <th className="py-2 pr-4">College</th>
+                          <th className="py-2 pr-4">Vendor</th>
+                          <th className="py-2 pr-4">Customer</th>
+                          <th className="py-2 pr-4">Total</th>
+                          <th className="py-2">Status</th>
+                        </tr>
+                      </thead>
+                      <tbody className="divide-y divide-slate-100 dark:divide-slate-800">
+                        {data.orders.length === 0 ? (
+                          <tr><td colSpan={6} className="py-6 text-center text-slate-400">No orders placed in this scope yet.</td></tr>
+                        ) : (
+                          data.orders.slice(0, 15).map((o) => (
+                            <tr key={o.id}>
+                              <td className="py-2.5 pr-4 font-mono font-bold">{o.orderNumber}</td>
+                              <td className="py-2.5 pr-4">{o.collegeId}</td>
+                              <td className="py-2.5 pr-4">{o.vendorName}</td>
+                              <td className="py-2.5 pr-4">{o.customerName}</td>
+                              <td className="py-2.5 pr-4 font-bold">{formatINR(o.totalAmount)}</td>
+                              <td className="py-2.5"><StatusBadge status={o.status} /></td>
+                            </tr>
+                          ))
+                        )}
+                      </tbody>
+                    </table>
+                  </div>
+                </Card>
+              </div>
+            )}
+
+            {tab === 'colleges' && (
+              <div className="space-y-4">
+                <div className="flex items-center justify-between">
+                  <h2 className="text-lg font-extrabold">Registered Universities &amp; Branding</h2>
+                  {data.scope === 'super_admin' && (
+                    <Button size="sm" onClick={() => setNewCollegeModal(true)}>
+                      <Plus className="h-4 w-4" /> Register College
+                    </Button>
+                  )}
+                </div>
+                <div className="grid md:grid-cols-3 gap-4">
+                  {data.colleges.map((c) => (
+                    <Card key={c.id} className="p-5 space-y-3">
+                      <div className="flex items-start justify-between gap-2">
+                        <div>
+                          <div className="font-extrabold text-base">{c.name}</div>
+                          <div className="text-xs text-slate-500">{c.city}, {c.state} · {c.subscriptionPlan.toUpperCase()}</div>
+                        </div>
+                        <StatusBadge status={c.status} />
+                      </div>
+                      <div className="text-[11px] text-slate-600 dark:text-slate-300 space-y-1">
+                        <div>ID Example: <span className="font-mono font-bold">{c.idExample}</span> · Faculty: <span className="font-mono font-bold">{c.facultyIdExample}</span></div>
+                        <div>Commission: <strong>{c.commissionRatePct}%</strong> · Base Fee: <strong>{formatINR(c.deliveryFeeBase)}</strong> · COD: <strong>{c.codEnabled ? 'On' : 'Off'}</strong></div>
+                      </div>
+                      <div className="rounded-xl bg-slate-50 dark:bg-slate-800/60 p-2.5 space-y-2">
+                        <div className="text-[10px] font-bold uppercase tracking-wider text-slate-500">College Admin Emails</div>
+                        <div className="flex flex-wrap gap-1">
+                          {(c.adminEmails && c.adminEmails.length ? c.adminEmails : ['arykothari@gmail.com']).map((em) => (
+                            <span key={em} className="inline-flex items-center gap-1 rounded-full bg-emerald-500/12 text-emerald-700 dark:text-emerald-300 px-2 py-0.5 text-[10px] font-semibold">
+                              {em}
+                              {data.scope === 'super_admin' && em !== 'arykothari@gmail.com' && (
+                                <button
+                                  type="button"
+                                  onClick={() => handleAssignAdminEmail(c.id, em, 'remove')}
+                                  className="hover:text-rose-500 cursor-pointer"
+                                  aria-label={`Remove ${em}`}
+                                >
+                                  ×
+                                </button>
+                              )}
+                            </span>
+                          ))}
+                        </div>
+                        {data.scope === 'super_admin' && (
+                          <div className="flex gap-1.5">
+                            <input
+                              value={adminEmailDraft[c.id] || ''}
+                              onChange={(e) => setAdminEmailDraft((prev) => ({ ...prev, [c.id]: e.target.value }))}
+                              placeholder="Add admin email..."
+                              className="flex-1 min-w-0 rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 px-2 py-1 text-[11px]"
+                            />
+                            <Button
+                              size="sm"
+                              variant="secondary"
+                              onClick={() => {
+                                handleAssignAdminEmail(c.id, adminEmailDraft[c.id] || '', 'add');
+                                setAdminEmailDraft((prev) => ({ ...prev, [c.id]: '' }));
+                              }}
+                            >
+                              Add
+                            </Button>
+                          </div>
+                        )}
+                      </div>
+                      {data.scope === 'super_admin' && (
+                        <div className="grid grid-cols-2 gap-2">
+                          <Button size="sm" variant="secondary" onClick={() => { setFilterCollegeId(c.id); setTab('verifications'); }}>
+                            Open Admin
+                          </Button>
+                          <Button size="sm" variant="outline" onClick={() => handleToggleCollegeStatus(c)}>
+                            {c.status === 'active' ? 'Suspend' : 'Activate'}
+                          </Button>
+                        </div>
+                      )}
+                    </Card>
+                  ))}
+                </div>
+              </div>
+            )}
+
+            {tab === 'verifications' && (
+              <div className="grid lg:grid-cols-2 gap-6">
+                <Card className="p-5 space-y-3">
+                  <div className="flex items-center gap-2 font-extrabold"><Users className="h-4 w-4 text-orange-500" /> Students, Faculty &amp; Riders</div>
+                  {data.users.length === 0 ? (
+                    <p className="text-xs text-slate-500">No user profiles registered yet.</p>
+                  ) : (
+                    data.users.map((u) => (
+                      <div key={u.uid} className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-slate-200 dark:border-slate-800 p-3 text-xs">
+                        <div>
+                          <div className="font-bold">{u.displayName} <span className="font-mono text-[10px] text-slate-400">({u.collegeIdNumber})</span></div>
+                          <div className="text-slate-500">{u.role} · {u.collegeId} · {u.email}</div>
+                        </div>
+                        <div className="flex items-center gap-1.5">
+                          <StatusBadge status={u.verificationStatus} />
+                          {u.verificationStatus !== 'verified' && (
+                            <Button size="sm" variant="emerald" onClick={() => verifyUser(u.uid, 'verified')}><Check className="h-3.5 w-3.5" /></Button>
+                          )}
+                          {u.verificationStatus !== 'suspended' && u.role !== 'super_admin' && (
+                            <Button size="sm" variant="danger" onClick={() => verifyUser(u.uid, 'suspended')}><X className="h-3.5 w-3.5" /></Button>
+                          )}
+                        </div>
+                      </div>
+                    ))
+                  )}
+                </Card>
+
+                <Card className="p-5 space-y-3">
+                  <div className="flex items-center gap-2 font-extrabold"><Store className="h-4 w-4 text-indigo-500" /> Vendors &amp; Shops</div>
+                  {data.vendors.map((v) => (
+                    <div key={v.id} className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-slate-200 dark:border-slate-800 p-3 text-xs">
+                      <div>
+                        <div className="font-bold">{v.name}</div>
+                        <div className="text-slate-500">{v.category} · {v.collegeId} · {v.ownerName}</div>
+                      </div>
+                      <div className="flex items-center gap-1.5">
+                        <StatusBadge status={v.verificationStatus} />
+                        {v.verificationStatus !== 'approved' && (
+                          <Button size="sm" variant="emerald" onClick={() => verifyVendor(v.id, 'approved')}><Check className="h-3.5 w-3.5" /></Button>
+                        )}
+                        {v.verificationStatus !== 'suspended' && (
+                          <Button size="sm" variant="danger" onClick={() => verifyVendor(v.id, 'suspended')}><X className="h-3.5 w-3.5" /></Button>
+                        )}
+                      </div>
+                    </div>
+                  ))}
+                </Card>
+              </div>
+            )}
+
+            {tab === 'campus' && (
+              <div className="grid lg:grid-cols-2 gap-6">
+                <Card className="p-5 space-y-3">
+                  <div className="flex items-center justify-between">
+                    <div className="flex items-center gap-2 font-extrabold"><MapPin className="h-4 w-4 text-orange-500" /> Hostels &amp; Buildings</div>
+                    <Button size="sm" onClick={() => setNewLocModal(true)}><Plus className="h-3.5 w-3.5" /> Add</Button>
+                  </div>
+                  {data.locations.map((l) => (
+                    <div key={l.id} className="rounded-xl bg-slate-50 dark:bg-slate-800/60 p-3 text-xs flex justify-between">
+                      <div>
+                        <div className="font-bold">{l.name}</div>
+                        <div className="text-slate-500">{l.type} · {l.zone} · Blocks: {l.blocks.join(', ')}</div>
+                      </div>
+                      <span className="font-mono text-[10px] text-slate-400">{l.collegeId}</span>
+                    </div>
+                  ))}
+                </Card>
+
+                <Card className="p-5 space-y-3">
+                  <div className="flex items-center justify-between">
+                    <div className="flex items-center gap-2 font-extrabold"><Tag className="h-4 w-4 text-emerald-500" /> Coupons &amp; Offers</div>
+                    <Button size="sm" variant="emerald" onClick={() => setNewCpnModal(true)}><Plus className="h-3.5 w-3.5" /> Create</Button>
+                  </div>
+                  {data.coupons.map((c) => (
+                    <div key={c.id} className="rounded-xl bg-slate-50 dark:bg-slate-800/60 p-3 text-xs flex justify-between items-center">
+                      <div>
+                        <div className="font-mono font-extrabold text-orange-600">{c.code} <span className="text-slate-500 font-sans font-normal">({c.audience})</span></div>
+                        <div className="text-slate-500">{c.title} · Min {formatINR(c.minOrder)}</div>
+                      </div>
+                      <span className="font-bold">{c.discountType === 'percent' ? `${c.discountValue}%` : formatINR(c.discountValue)}</span>
+                    </div>
+                  ))}
+                </Card>
+              </div>
+            )}
+
+            {tab === 'finance' && (
+              <Card className="p-5 space-y-3">
+                <h3 className="font-extrabold">Admin-Controlled Payout Queue</h3>
+                {data.payouts.length === 0 ? (
+                  <p className="text-xs text-slate-500">No payout requests submitted yet.</p>
+                ) : (
+                  data.payouts.map((p) => (
+                    <div key={p.id} className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-slate-200 dark:border-slate-800 p-3 text-xs">
+                      <div>
+                        <div className="font-bold">{p.partyName} ({p.partyType}) · {formatINR(p.amount)}</div>
+                        <div className="text-slate-500">{p.method} · {formatTimeAgo(p.requestedAt)} {p.referenceId ? `· Ref: ${p.referenceId}` : ''}</div>
+                      </div>
+                      <div className="flex items-center gap-2">
+                        <StatusBadge status={p.status} />
+                        {p.status !== 'completed' && (
+                          <Button size="sm" variant="emerald" onClick={() => setPayModal(p)}>Process</Button>
+                        )}
+                      </div>
+                    </div>
+                  ))
+                )}
+              </Card>
+            )}
+
+            {tab === 'audit' && (
+              <div className="grid lg:grid-cols-2 gap-6">
+                <Card className="p-5 space-y-3">
+                  <div className="font-extrabold flex items-center gap-2"><AlertTriangle className="h-4 w-4 text-rose-500" /> Support &amp; SOS Tickets</div>
+                  {data.tickets.length === 0 ? (
+                    <p className="text-xs text-slate-500">No open support or safety tickets.</p>
+                  ) : (
+                    data.tickets.map((t) => (
+                      <div key={t.id} className="rounded-xl border border-slate-200 dark:border-slate-800 p-3 text-xs space-y-1.5">
+                        <div className="flex items-center justify-between">
+                          <span className="font-bold">{t.subject}</span>
+                          <div className="flex gap-1"><StatusBadge status={t.priority} /><StatusBadge status={t.status} /></div>
+                        </div>
+                        <p className="text-slate-500">{t.description}</p>
+                        {t.status !== 'resolved' && (
+                          <Button size="sm" variant="outline" onClick={() => resolveTicket(t.id)}>Mark Resolved</Button>
+                        )}
+                      </div>
+                    ))
+                  )}
+                </Card>
+
+                <Card className="p-5 space-y-2.5 max-h-[540px] overflow-y-auto">
+                  <div className="font-extrabold flex items-center gap-2"><FileText className="h-4 w-4 text-slate-500" /> Security &amp; Audit Trail</div>
+                  {data.auditLogs.length === 0 ? (
+                    <p className="text-xs text-slate-500">Audit events will stream here.</p>
+                  ) : (
+                    data.auditLogs.map((a) => (
+                      <div key={a.id} className="rounded-xl bg-slate-50 dark:bg-slate-800/60 p-2.5 text-[11px]">
+                        <div className="flex justify-between font-bold">
+                          <span className="font-mono">{a.action}</span>
+                          <span className="text-slate-400">{formatTimeAgo(a.createdAt)}</span>
+                        </div>
+                        <div className="text-slate-500">{a.actorEmail} ({a.collegeId}) · {a.details}</div>
+                      </div>
+                    ))
+                  )}
+                </Card>
+              </div>
+            )}
+          </>
+        )}
+      </main>
+
+      {/* Register College Modal */}
+      <Modal open={newCollegeModal} onClose={() => setNewCollegeModal(false)} title="Register New College Tenant">
+        <form onSubmit={handleCreateCollege} className="space-y-3">
+          <input required placeholder="Full University / College Name *" value={colForm.name} onChange={(e) => setColForm({ ...colForm, name: e.target.value })} className="w-full rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 px-3 py-2 text-sm" />
+          <div className="grid grid-cols-2 gap-3">
+            <input required placeholder="Short Name" value={colForm.shortName} onChange={(e) => setColForm({ ...colForm, shortName: e.target.value })} className="rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 px-3 py-2 text-sm" />
+            <input required placeholder="City *" value={colForm.city} onChange={(e) => setColForm({ ...colForm, city: e.target.value })} className="rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 px-3 py-2 text-sm" />
+            <input placeholder="Email Domain (e.g. nit.ac.in)" value={colForm.emailDomains} onChange={(e) => setColForm({ ...colForm, emailDomains: e.target.value })} className="rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 px-3 py-2 text-sm" />
+            <select value={colForm.subscriptionPlan} onChange={(e) => setColForm({ ...colForm, subscriptionPlan: e.target.value })} className="rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 px-3 py-2 text-sm">
+              <option value="starter">Starter Plan</option>
+              <option value="growth">Growth Plan</option>
+              <option value="enterprise">Enterprise Plan</option>
+            </select>
+            <input placeholder="Student ID Example" value={colForm.idExample} onChange={(e) => setColForm({ ...colForm, idExample: e.target.value })} className="rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 px-3 py-2 text-sm font-mono" />
+            <input placeholder="Commission %" type="number" value={colForm.commissionRatePct} onChange={(e) => setColForm({ ...colForm, commissionRatePct: e.target.value })} className="rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 px-3 py-2 text-sm" />
+          </div>
+          <div className="flex items-center gap-4 text-xs">
+            <label className="flex items-center gap-1.5"><input type="checkbox" checked={colForm.codEnabled} onChange={(e) => setColForm({ ...colForm, codEnabled: e.target.checked })} /> Enable COD</label>
+            <label className="flex items-center gap-1.5"><input type="checkbox" checked={colForm.facultyFreeDelivery} onChange={(e) => setColForm({ ...colForm, facultyFreeDelivery: e.target.checked })} /> Faculty Free Delivery</label>
+          </div>
+          <Button type="submit" className="w-full">Provision Branded Campus</Button>
+        </form>
+      </Modal>
+
+      {/* Add Location Modal */}
+      <Modal open={newLocModal} onClose={() => setNewLocModal(false)} title="Add Campus Location">
+        <form onSubmit={handleAddLocation} className="space-y-3">
+          <select value={locForm.type} onChange={(e) => setLocForm({ ...locForm, type: e.target.value })} className="w-full rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 px-3 py-2 text-sm">
+            <option value="hostel">Hostel</option>
+            <option value="academic_building">Academic Building</option>
+            <option value="pickup_point">Pickup / Drop Point</option>
+          </select>
+          <input required placeholder="Building / Hostel Name" value={locForm.name} onChange={(e) => setLocForm({ ...locForm, name: e.target.value })} className="w-full rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 px-3 py-2 text-sm" />
+          <input placeholder="Blocks (comma separated)" value={locForm.blocks} onChange={(e) => setLocForm({ ...locForm, blocks: e.target.value })} className="w-full rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 px-3 py-2 text-sm" />
+          <input placeholder="Zone" value={locForm.zone} onChange={(e) => setLocForm({ ...locForm, zone: e.target.value })} className="w-full rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 px-3 py-2 text-sm" />
+          <Button type="submit" className="w-full">Save Location</Button>
+        </form>
+      </Modal>
+
+      {/* Create Coupon Modal */}
+      <Modal open={newCpnModal} onClose={() => setNewCpnModal(false)} title="Create College Coupon">
+        <form onSubmit={handleAddCoupon} className="space-y-3">
+          <input required placeholder="CODE (e.g. EXAMNIGHT)" value={cpnForm.code} onChange={(e) => setCpnForm({ ...cpnForm, code: e.target.value.toUpperCase() })} className="w-full rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 px-3 py-2 text-sm font-mono uppercase" />
+          <input required placeholder="Offer Title" value={cpnForm.title} onChange={(e) => setCpnForm({ ...cpnForm, title: e.target.value })} className="w-full rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 px-3 py-2 text-sm" />
+          <div className="grid grid-cols-3 gap-2">
+            <select value={cpnForm.discountType} onChange={(e) => setCpnForm({ ...cpnForm, discountType: e.target.value })} className="rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 px-2 py-2 text-xs">
+              <option value="flat">Flat ₹</option>
+              <option value="percent">Percent %</option>
+            </select>
+            <input type="number" placeholder="Value" value={cpnForm.discountValue} onChange={(e) => setCpnForm({ ...cpnForm, discountValue: e.target.value })} className="rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 px-2 py-2 text-xs" />
+            <select value={cpnForm.audience} onChange={(e) => setCpnForm({ ...cpnForm, audience: e.target.value })} className="rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 px-2 py-2 text-xs">
+              <option value="all">All</option>
+              <option value="student">Students</option>
+              <option value="faculty">Faculty</option>
+            </select>
+          </div>
+          <Button type="submit" variant="emerald" className="w-full">Publish Coupon</Button>
+        </form>
+      </Modal>
+
+      {/* Process Payout Modal */}
+      <Modal open={Boolean(payModal)} onClose={() => setPayModal(null)} title={`Reconcile Payout · ${formatINR(payModal?.amount)}`}>
+        <div className="space-y-3">
+          <div className="text-xs text-slate-500">To: <strong>{payModal?.partyName}</strong> ({payModal?.partyType}) via {payModal?.method}</div>
+          <input value={payRef} onChange={(e) => setPayRef(e.target.value)} placeholder="Confirmed Bank / UPI Reference ID (required to complete)" className="w-full rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 px-3 py-2 text-sm font-mono" />
+          <div className="grid grid-cols-3 gap-2">
+            <Button size="sm" variant="outline" onClick={() => handleProcessPayout('processing')}>Processing</Button>
+            <Button size="sm" variant="danger" onClick={() => handleProcessPayout('failed')}>Failed</Button>
+            <Button size="sm" variant="emerald" onClick={() => handleProcessPayout('completed')}>Completed</Button>
+          </div>
+        </div>
+      </Modal>
+    </div>
+  );
+}

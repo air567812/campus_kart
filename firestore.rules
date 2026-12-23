@@ -1,0 +1,238 @@
+rules_version = '2';
+
+// ===============================================================
+// CampusKart Cloud Firestore Security Rules
+// Target Database: campuskart-db (Firestore Enterprise)
+// Architecture: Centralized Express API (server.js) uses
+//   firebase-admin/firestore with verifyIdToken() for ALL writes
+//   and ALL admin, vendor, rider, and catalog reads.
+//   The browser Web SDK ONLY performs two authenticated,
+//   read-only real-time onSnapshot queries:
+//     1. notifications where recipientId == request.auth.uid
+//     2. orders where customerId == request.auth.uid
+//   All direct client writes are unconditionally denied.
+// ===============================================================
+//
+// ===============================================================
+// Assumed Data Model
+// ===============================================================
+//
+// Collection: notifications
+// Document ID: {notifId} (server-generated, e.g., ntf_...)
+// Fields (written exclusively by server.js via Admin SDK):
+//   - id: string (required, max 64) - notification identifier
+//   - collegeId: string (optional, max 64) - tenant college id or 'platform'
+//   - recipientId: string (required, max 128, immutable) - target Firebase Auth UID
+//   - role: string (optional, max 30) - recipient role context
+//   - orderId: string (optional, max 64) - related order id
+//   - title: string (required, max 140) - notification headline
+//   - body: string (optional, max 500) - notification body text
+//   - type: string (optional, max 40) - notification category
+//   - isRead: bool (required) - read state (updated via /api/notifications/read-all)
+//   - createdAt: string (optional, ISO timestamp string) - creation time
+//
+// Collection: orders
+// Document ID: {orderId} (server-generated)
+// Fields (written exclusively by server.js via Admin SDK):
+//   - id: string (required, max 64) - order identifier
+//   - orderNumber: string (optional, max 40) - display order code
+//   - collegeId: string (required, max 64) - tenant college id
+//   - customerId: string (required, max 128, immutable) - ordering Firebase Auth UID
+//   - customerName: string (optional) - customer display name
+//   - customerRole: string (optional) - customer role ('student' or 'faculty')
+//   - customerPhoneMasked: string (optional) - masked phone number
+//   - vendorId: string (required, max 64) - vendor id
+//   - vendorOwnerId: string (optional, max 128) - vendor owner UID
+//   - vendorName: string (optional) - vendor display name
+//   - vendorZone: string (optional) - campus zone
+//   - riderId: string (optional, max 128) - assigned rider UID
+//   - riderName: string (optional) - assigned rider display name
+//   - riderPhoneMasked: string (optional) - masked rider phone number
+//   - deliveryMode: string (optional) - rider delivery mode
+//   - items: list (optional) - ordered line items
+//   - deliveryAddress: map (optional) - campus delivery drop details
+//   - status: string (required, max 30) - lifecycle status
+//   - statusHistory: list (optional) - lifecycle transition log
+//   - subtotal: number (optional) - items subtotal
+//   - discountAmount: number (optional) - applied discount
+//   - deliveryFee: number (optional) - delivery fee
+//   - serviceFee: number (optional) - service fee
+//   - totalAmount: number (required) - final order total
+//   - commissionAmount: number (optional) - platform commission
+//   - riderFeeAmount: number (optional) - rider payout fee
+//   - paymentMethod: string (optional, max 30) - payment method
+//   - paymentStatus: string (optional, max 30) - payment status
+//   - paymentRef: string (optional) - sandbox payment reference
+//   - idempotencyKey: string (optional, max 100) - order deduplication key
+//   - pickupOtpForVendor: string (optional) - WARNING: visible to customer if stored on order doc
+//   - deliveryOtpForCustomer: string (optional) - customer delivery confirmation OTP
+//   - dispatchCandidates: list (optional) - candidate riders metadata
+//   - createdAt: string (optional, ISO timestamp string) - creation time
+//   - updatedAt: string (optional, ISO timestamp string) - last update time
+//
+// Server-only collections (all client reads and writes denied):
+//   - colleges/{collegeId}: College tenant configuration and branding
+//   - campusLocations/{locationId}: Hostels, buildings, and drop points
+//   - userProfiles/{uid}: Authenticated user profiles with PII and role
+//   - vendors/{vendorId}: Campus vendor storefronts
+//   - vendorSecrets/{vendorId}: Bank/UPI payout details and license metadata
+//   - products/{productId}: Menu items and SKU catalog
+//   - coupons/{couponId}: College discount coupons
+//   - riders/{riderId}: Rider duty state, PII, and earnings
+//   - orderSecrets/{orderId}: Pickup/delivery OTPs and unmasked phone numbers
+//   - dispatchRequests/{reqId}: Dispatch offers sent to eligible riders
+//   - ledgerEntries/{entryId}: Immutable financial ledger entries
+//   - payouts/{payoutId}: Admin-controlled payout reconciliations
+//   - supportTickets/{ticketId}: Customer, rider SOS, vendor, and college tickets
+//   - auditLogs/{logId}: Immutable security and administrative audit trail
+//   - platformConfig/{docId}: Global platform settings and defaults
+//
+// ===============================================================
+//
+// ===============================================================
+// Access Matrix
+// ===============================================================
+// | Collection          | get                                  | list                                 | create | update | delete |
+// |---------------------|--------------------------------------|--------------------------------------|--------|--------|--------|
+// | notifications       | recipientId == request.auth.uid      | recipientId == request.auth.uid      | DENY   | DENY   | DENY   |
+// | orders              | customerId == request.auth.uid       | customerId == request.auth.uid       | DENY   | DENY   | DENY   |
+// | colleges            | DENY (Express Admin SDK only)        | DENY (Express Admin SDK only)        | DENY   | DENY   | DENY   |
+// | campusLocations     | DENY (Express Admin SDK only)        | DENY (Express Admin SDK only)        | DENY   | DENY   | DENY   |
+// | userProfiles        | DENY (Express Admin SDK only)        | DENY (Express Admin SDK only)        | DENY   | DENY   | DENY   |
+// | vendors             | DENY (Express Admin SDK only)        | DENY (Express Admin SDK only)        | DENY   | DENY   | DENY   |
+// | vendorSecrets       | DENY (Express Admin SDK only)        | DENY (Express Admin SDK only)        | DENY   | DENY   | DENY   |
+// | products            | DENY (Express Admin SDK only)        | DENY (Express Admin SDK only)        | DENY   | DENY   | DENY   |
+// | coupons             | DENY (Express Admin SDK only)        | DENY (Express Admin SDK only)        | DENY   | DENY   | DENY   |
+// | riders              | DENY (Express Admin SDK only)        | DENY (Express Admin SDK only)        | DENY   | DENY   | DENY   |
+// | orderSecrets        | DENY (Express Admin SDK only)        | DENY (Express Admin SDK only)        | DENY   | DENY   | DENY   |
+// | dispatchRequests    | DENY (Express Admin SDK only)        | DENY (Express Admin SDK only)        | DENY   | DENY   | DENY   |
+// | ledgerEntries       | DENY (Express Admin SDK only)        | DENY (Express Admin SDK only)        | DENY   | DENY   | DENY   |
+// | payouts             | DENY (Express Admin SDK only)        | DENY (Express Admin SDK only)        | DENY   | DENY   | DENY   |
+// | supportTickets      | DENY (Express Admin SDK only)        | DENY (Express Admin SDK only)        | DENY   | DENY   | DENY   |
+// | auditLogs           | DENY (Express Admin SDK only)        | DENY (Express Admin SDK only)        | DENY   | DENY   | DENY   |
+// | platformConfig      | DENY (Express Admin SDK only)        | DENY (Express Admin SDK only)        | DENY   | DENY   | DENY   |
+// | /{document=**}      | DENY (default fallback)              | DENY (default fallback)              | DENY   | DENY   | DENY   |
+// ===============================================================
+//
+// NOTE: Because every collection denies client create/update/delete
+// (allow write: if false;), schema and business-logic validation
+// runs exclusively in the Express backend using firebase-admin.
+// ===============================================================
+
+service cloud.firestore {
+  match /databases/{database}/documents {
+
+    // ===============================================================
+    // Helper Functions
+    // ===============================================================
+
+    // Verify caller holds a valid Firebase Auth identity.
+    function isAuthenticated() {
+      return request.auth != null;
+    }
+
+    // Verify caller is the recipient of the notification document.
+    function isNotificationRecipient() {
+      return isAuthenticated() &&
+        resource.data.recipientId == request.auth.uid;
+    }
+
+    // Verify caller is the customer who owns the order document.
+    function isOrderCustomer() {
+      return isAuthenticated() &&
+        resource.data.customerId == request.auth.uid;
+    }
+
+    // ===============================================================
+    // Client Real-Time Read-Only Collections
+    // ===============================================================
+
+    // Used by src/lib/store.tsx:
+    //   query(collection(db, 'notifications'), where('recipientId', '==', user.uid))
+    match /notifications/{notifId} {
+      allow get: if isNotificationRecipient();
+      allow list: if isNotificationRecipient();
+      allow write: if false;
+    }
+
+    // Used by src/apps/CustomerApp.tsx:
+    //   query(collection(db, 'orders'), where('customerId', '==', authUser.uid))
+    match /orders/{orderId} {
+      allow get: if isOrderCustomer();
+      allow list: if isOrderCustomer();
+      allow write: if false;
+    }
+
+    // ===============================================================
+    // Server-Only Collections (Express Admin SDK Exclusive)
+    // ===============================================================
+
+    match /colleges/{collegeId} {
+      allow read, write: if false;
+    }
+
+    match /campusLocations/{locationId} {
+      allow read, write: if false;
+    }
+
+    match /userProfiles/{uid} {
+      allow read, write: if false;
+    }
+
+    match /vendors/{vendorId} {
+      allow read, write: if false;
+    }
+
+    match /vendorSecrets/{vendorId} {
+      allow read, write: if false;
+    }
+
+    match /products/{productId} {
+      allow read, write: if false;
+    }
+
+    match /coupons/{couponId} {
+      allow read, write: if false;
+    }
+
+    match /riders/{riderId} {
+      allow read, write: if false;
+    }
+
+    match /orderSecrets/{orderId} {
+      allow read, write: if false;
+    }
+
+    match /dispatchRequests/{reqId} {
+      allow read, write: if false;
+    }
+
+    match /ledgerEntries/{entryId} {
+      allow read, write: if false;
+    }
+
+    match /payouts/{payoutId} {
+      allow read, write: if false;
+    }
+
+    match /supportTickets/{ticketId} {
+      allow read, write: if false;
+    }
+
+    match /auditLogs/{logId} {
+      allow read, write: if false;
+    }
+
+    match /platformConfig/{docId} {
+      allow read, write: if false;
+    }
+
+    // ===============================================================
+    // Default Deny Fallback (all undeclared paths and subcollections)
+    // ===============================================================
+
+    match /{document=**} {
+      allow read, write: if false;
+    }
+  }
+}

@@ -1,0 +1,10 @@
+{
+  "name": "CampusKart — Delivery Partner",
+  "short_name": "CK Rider",
+  "description": "Flexible student delivery partner app with smart dispatch and earnings.",
+  "start_url": "/rider",
+  "display": "standalone",
+  "background_color": "#ECFDF5",
+  "theme_color": "#059669",
+  "icons": [{ "src": "/favicon.svg", "sizes": "any", "type": "image/svg+xml" }]
+}

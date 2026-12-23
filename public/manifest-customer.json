@@ -1,0 +1,10 @@
+{
+  "name": "CampusKart — Customer App",
+  "short_name": "CampusKart",
+  "description": "Order food, snacks, groceries & stationery across your campus.",
+  "start_url": "/app",
+  "display": "standalone",
+  "background_color": "#FFF7ED",
+  "theme_color": "#FF5B22",
+  "icons": [{ "src": "/favicon.svg", "sizes": "any", "type": "image/svg+xml" }]
+}

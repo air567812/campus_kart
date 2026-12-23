@@ -1,0 +1,6 @@
+{
+  "projects": {
+    "default": "neural-might-swpgt",
+    "production": "neural-might-swpgt"
+  }
+}

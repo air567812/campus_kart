@@ -1,0 +1,10 @@
+{
+  "name": "CampusKart — Admin Console",
+  "short_name": "CK Admin",
+  "description": "Multi-tenant Super Admin & College Admin operations console.",
+  "start_url": "/admin",
+  "display": "standalone",
+  "background_color": "#0F172A",
+  "theme_color": "#0F172A",
+  "icons": [{ "src": "/favicon.svg", "sizes": "any", "type": "image/svg+xml" }]
+}

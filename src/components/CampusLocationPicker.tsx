@@ -1,0 +1,208 @@
+import React, { useState } from 'react';
+import { MapPin, Building2, Home, Plus, Check } from 'lucide-react';
+import { Modal, Button } from './ui';
+import { useCampusKart } from '../lib/store';
+import { apiRequest } from '../lib/api';
+import type { DeliveryAddress } from '../lib/types';
+
+export function CampusLocationPicker({ open, onClose }: { open: boolean; onClose: () => void }) {
+  const { activeCollege, locations, selectedAddress, setSelectedAddress, profile, refreshMe, authUser, toast } =
+    useCampusKart();
+  const [locType, setLocType] = useState<'hostel' | 'academic_building' | 'pickup_point'>('hostel');
+  const [locId, setLocId] = useState('');
+  const [block, setBlock] = useState('');
+  const [floor, setFloor] = useState('');
+  const [roomOrDept, setRoomOrDept] = useState('');
+  const [label, setLabel] = useState('Hostel Room');
+  const [instructions, setInstructions] = useState('');
+  const [saving, setSaving] = useState(false);
+
+  const filtered = locations.filter((l) =>
+    locType === 'academic_building' ? l.type === 'academic_building' || l.type === 'department' : l.type === locType
+  );
+  const chosenLoc = filtered.find((l) => l.id === locId) || filtered[0] || locations[0];
+
+  const handleSave = async () => {
+    if (!chosenLoc) return;
+    const addr: DeliveryAddress = {
+      id: `addr-${Date.now()}`,
+      label: label.trim() || (locType === 'hostel' ? 'Hostel' : 'Academic'),
+      locationType: locType,
+      buildingName: chosenLoc.name,
+      block: block || chosenLoc.blocks?.[0] || '',
+      floor: floor || chosenLoc.floors?.[0] || '',
+      roomOrDept: roomOrDept.trim() || (locType === 'hostel' ? 'Room 101' : 'Reception'),
+      dropPoint: locType === 'pickup_point' ? chosenLoc.name : '',
+      zone: chosenLoc.zone,
+      instructions: instructions.trim(),
+    };
+    setSelectedAddress(addr);
+    if (authUser && profile) {
+      setSaving(true);
+      try {
+        const next = [addr, ...(profile.savedAddresses || []).filter((a) => a.buildingName !== addr.buildingName || a.roomOrDept !== addr.roomOrDept)].slice(0, 6);
+        await apiRequest('/api/me/addresses', { method: 'PUT', body: JSON.stringify({ savedAddresses: next }) });
+        await refreshMe();
+        toast('Campus drop point saved', 'success');
+      } catch {
+        // still keep selectedAddress in session
+      } finally {
+        setSaving(false);
+      }
+    } else {
+      toast('Drop point updated for this session', 'info');
+    }
+    onClose();
+  };
+
+  return (
+    <Modal
+      open={open}
+      onClose={onClose}
+      title="Select Campus Delivery Point"
+      subtitle={`${activeCollege?.name || 'Campus'} — Choose hostel, academic building, or pickup gate`}
+    >
+      <div className="space-y-4">
+        {profile?.savedAddresses && profile.savedAddresses.length > 0 && (
+          <div>
+            <div className="text-xs font-bold text-slate-500 uppercase tracking-wider mb-2">Saved Locations</div>
+            <div className="grid gap-2">
+              {profile.savedAddresses.map((addr) => {
+                const active = selectedAddress?.id === addr.id;
+                return (
+                  <button
+                    key={addr.id}
+                    onClick={() => {
+                      setSelectedAddress(addr);
+                      onClose();
+                    }}
+                    className={`flex items-center justify-between rounded-2xl border p-3 text-left cursor-pointer ${
+                      active
+                        ? 'border-orange-500 bg-orange-50 dark:bg-orange-500/10'
+                        : 'border-slate-200 dark:border-slate-800 hover:bg-slate-50 dark:hover:bg-slate-800'
+                    }`}
+                  >
+                    <div className="flex items-start gap-2.5">
+                      <MapPin className="h-4 w-4 text-orange-500 mt-0.5 shrink-0" />
+                      <div>
+                        <div className="text-xs font-bold text-slate-900 dark:text-white">{addr.label} · {addr.buildingName}</div>
+                        <div className="text-[11px] text-slate-500">
+                          {[addr.block, addr.floor, addr.roomOrDept].filter(Boolean).join(' • ')}
+                        </div>
+                      </div>
+                    </div>
+                    {active && <Check className="h-4 w-4 text-orange-600" />}
+                  </button>
+                );
+              })}
+            </div>
+          </div>
+        )}
+
+        <div className="border-t border-slate-100 dark:border-slate-800 pt-4 space-y-3">
+          <div className="text-xs font-bold text-slate-500 uppercase tracking-wider flex items-center gap-1.5">
+            <Plus className="h-3.5 w-3.5" /> Add Campus Location
+          </div>
+          <div className="grid grid-cols-3 gap-2">
+            {[
+              { id: 'hostel' as const, label: 'Hostel', icon: Home },
+              { id: 'academic_building' as const, label: 'Academic', icon: Building2 },
+              { id: 'pickup_point' as const, label: 'Drop Gate', icon: MapPin },
+            ].map((t) => {
+              const Icon = t.icon;
+              const active = locType === t.id;
+              return (
+                <button
+                  key={t.id}
+                  type="button"
+                  onClick={() => {
+                    setLocType(t.id);
+                    setLocId('');
+                  }}
+                  className={`rounded-xl border py-2 px-2 text-xs font-semibold flex items-center justify-center gap-1.5 cursor-pointer ${
+                    active
+                      ? 'border-orange-500 bg-orange-50 dark:bg-orange-500/10 text-orange-700 dark:text-orange-300'
+                      : 'border-slate-200 dark:border-slate-700 text-slate-600 dark:text-slate-300'
+                  }`}
+                >
+                  <Icon className="h-3.5 w-3.5" />
+                  {t.label}
+                </button>
+              );
+            })}
+          </div>
+
+          <div>
+            <label className="block text-xs font-semibold mb-1">Building / Hostel Name</label>
+            <select
+              value={chosenLoc?.id || ''}
+              onChange={(e) => setLocId(e.target.value)}
+              className="w-full rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 px-3 py-2.5 text-sm"
+            >
+              {(filtered.length ? filtered : locations).map((l) => (
+                <option key={l.id} value={l.id}>
+                  {l.name} ({l.zone})
+                </option>
+              ))}
+            </select>
+          </div>
+
+          <div className="grid grid-cols-3 gap-2">
+            <div>
+              <label className="block text-xs font-semibold mb-1">Block / Wing</label>
+              <select
+                value={block || chosenLoc?.blocks?.[0] || ''}
+                onChange={(e) => setBlock(e.target.value)}
+                className="w-full rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 px-2.5 py-2 text-xs"
+              >
+                {(chosenLoc?.blocks || ['Main']).map((b) => (
+                  <option key={b} value={b}>{b}</option>
+                ))}
+              </select>
+            </div>
+            <div>
+              <label className="block text-xs font-semibold mb-1">Floor</label>
+              <select
+                value={floor || chosenLoc?.floors?.[0] || ''}
+                onChange={(e) => setFloor(e.target.value)}
+                className="w-full rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 px-2.5 py-2 text-xs"
+              >
+                {(chosenLoc?.floors || ['Ground']).map((f) => (
+                  <option key={f} value={f}>{f}</option>
+                ))}
+              </select>
+            </div>
+            <div>
+              <label className="block text-xs font-semibold mb-1">{locType === 'hostel' ? 'Room #' : 'Room / Dept'}</label>
+              <input
+                value={roomOrDept}
+                onChange={(e) => setRoomOrDept(e.target.value)}
+                placeholder="204"
+                className="w-full rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 px-2.5 py-2 text-xs"
+              />
+            </div>
+          </div>
+
+          <div className="grid sm:grid-cols-2 gap-2">
+            <input
+              value={label}
+              onChange={(e) => setLabel(e.target.value)}
+              placeholder="Label (e.g. My Hostel)"
+              className="w-full rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 px-3 py-2 text-xs"
+            />
+            <input
+              value={instructions}
+              onChange={(e) => setInstructions(e.target.value)}
+              placeholder="Drop instructions (e.g. Call at gate)"
+              className="w-full rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 px-3 py-2 text-xs"
+            />
+          </div>
+
+          <Button className="w-full" onClick={handleSave} disabled={saving || !chosenLoc}>
+            {saving ? 'Saving...' : 'Confirm Campus Drop Point'}
+          </Button>
+        </div>
+      </div>
+    </Modal>
+  );
+}

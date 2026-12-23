@@ -1,0 +1,10 @@
+{
+  "name": "CampusKart — Vendor Studio",
+  "short_name": "CK Vendor",
+  "description": "Manage live campus orders, menus, inventory, and sales analytics.",
+  "start_url": "/vendor",
+  "display": "standalone",
+  "background_color": "#EEF2FF",
+  "theme_color": "#4F46E5",
+  "icons": [{ "src": "/favicon.svg", "sizes": "any", "type": "image/svg+xml" }]
+}

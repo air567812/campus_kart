@@ -1,0 +1,39 @@
+{
+  "name": "campuskart",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "description": "Universal Multi-College Hyperlocal Delivery Ecosystem — Customer, Delivery Partner, Vendor & Admin Apps",
+  "scripts": {
+    "dev": "vite",
+    "build": "vite build",
+    "preview": "vite preview",
+    "start": "node server.js",
+    "typecheck": "tsc --noEmit",
+    "test:api": "node tests/e2e-check.mjs"
+  },
+  "dependencies": {
+    "compression": "^1.8.0",
+    "cors": "^2.8.5",
+    "express": "^4.21.2",
+    "firebase-admin": "^13.5.0",
+    "helmet": "^8.1.0"
+  },
+  "devDependencies": {
+    "@tailwindcss/vite": "^4.1.12",
+    "@types/express": "^5.0.3",
+    "@types/node": "^22.18.0",
+    "@types/react": "^19.1.12",
+    "@types/react-dom": "^19.1.9",
+    "@vitejs/plugin-react": "^5.0.2",
+    "firebase": "^11.10.0",
+    "lucide-react": "^0.542.0",
+    "react": "^19.1.1",
+    "react-dom": "^19.1.1",
+    "recharts": "^3.1.2",
+    "tailwindcss": "^4.1.12",
+    "tesseract.js": "^7.0.0",
+    "typescript": "^5.9.2",
+    "vite": "^7.1.3"
+  }
+}
