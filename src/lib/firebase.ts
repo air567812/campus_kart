@@ -1,5 +1,15 @@
 import { initializeApp } from 'firebase/app';
-import { getAuth, GoogleAuthProvider, signInWithPopup, signOut as fbSignOut } from 'firebase/auth';
+import {
+  getAuth,
+  GoogleAuthProvider,
+  signInWithPopup,
+  signOut as fbSignOut,
+  signInWithEmailAndPassword,
+  createUserWithEmailAndPassword,
+  sendPasswordResetEmail,
+  sendEmailVerification,
+  updateProfile,
+} from 'firebase/auth';
 import { getFirestore } from 'firebase/firestore';
 import firebaseConfig from '../../firebase-applet-config.json';
 
@@ -32,6 +42,23 @@ export function isEmbeddedIframe(): boolean {
 
 export async function signInWithGoogle() {
   return signInWithPopup(auth, googleProvider);
+}
+
+export async function signInWithEmail(email: string, password: string) {
+  return signInWithEmailAndPassword(auth, email.trim(), password);
+}
+
+export async function signUpWithEmail(email: string, password: string, displayName?: string) {
+  const cred = await createUserWithEmailAndPassword(auth, email.trim(), password);
+  if (displayName?.trim()) {
+    await updateProfile(cred.user, { displayName: displayName.trim() }).catch(() => {});
+  }
+  await sendEmailVerification(cred.user).catch(() => {});
+  return cred;
+}
+
+export async function resetPasswordEmail(email: string) {
+  return sendPasswordResetEmail(auth, email.trim());
 }
 
 export async function signOutUser() {

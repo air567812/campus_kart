@@ -26,7 +26,7 @@ import { MenuImageScanner } from '../components/MenuImageScanner';
 import type { Order, PayoutRecord, Product, Vendor } from '../lib/types';
 
 export function VendorApp() {
-  const { authUser, colleges, activeCollege, handleGoogleSignIn, handleSignOut, toast, refreshCatalog } = useCampusKart();
+  const { authUser, colleges, activeCollege, openAuthModal, handleSignOut, toast, refreshCatalog } = useCampusKart();
   const [tab, setTab] = useState<'orders' | 'menu' | 'analytics'>('orders');
   const [vendors, setVendors] = useState<Vendor[]>([]);
   const [selectedVendorId, setSelectedVendorId] = useState<string>('');
@@ -338,7 +338,7 @@ export function VendorApp() {
               </>
             )}
             {!authUser && (
-              <Button size="sm" variant="indigo" onClick={handleGoogleSignIn}>
+              <Button size="sm" variant="indigo" onClick={() => openAuthModal('vendor')}>
                 <Mail className="h-3.5 w-3.5" /> Email Sign In
               </Button>
             )}
@@ -357,11 +357,11 @@ export function VendorApp() {
                 Add your shop and start selling across campuses.
               </h1>
               <p className="text-xs sm:text-sm text-indigo-100/90 leading-relaxed">
-                Not a college student or faculty member? Sign in using <strong>your own personal or business email ID</strong>—no College ID or <span className="font-mono">.ac.in</span> email required. You can register one or multiple shops, manage menus &amp; stock, and accept live campus orders.
+                Not a college student or faculty member? Sign in using <strong>any email ID &amp; password</strong> or Google—no College ID or <span className="font-mono">.ac.in</span> email required. Register one or multiple shops, scan menu photos, and accept live campus orders.
               </p>
               <div className="flex flex-wrap gap-2.5 pt-1">
-                <Button size="lg" variant="secondary" onClick={handleGoogleSignIn}>
-                  <Mail className="h-4 w-4" /> Sign in with Your Email (Google)
+                <Button size="lg" variant="secondary" onClick={() => openAuthModal('vendor')}>
+                  <Mail className="h-4 w-4" /> Sign In / Create Account with Email
                 </Button>
               </div>
             </div>

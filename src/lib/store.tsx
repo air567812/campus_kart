@@ -1,7 +1,17 @@
 import React, { createContext, useCallback, useContext, useEffect, useMemo, useRef, useState } from 'react';
 import { onAuthStateChanged, type User } from 'firebase/auth';
 import { collection, limit, onSnapshot, query, where } from 'firebase/firestore';
-import { auth, db, signInWithGoogle, signOutUser, isEmbeddedIframe, getNormalizedStandaloneUrl } from './firebase';
+import {
+  auth,
+  db,
+  signInWithGoogle,
+  signInWithEmail,
+  signUpWithEmail,
+  resetPasswordEmail,
+  signOutUser,
+  isEmbeddedIframe,
+  getNormalizedStandaloneUrl,
+} from './firebase';
 import { apiRequest } from './api';
 import type {
   AppNotification,
@@ -41,6 +51,9 @@ interface CampusKartContextValue {
   myVendors: Vendor[];
   refreshMe: () => Promise<void>;
   handleGoogleSignIn: () => Promise<User | null>;
+  handleEmailSignIn: (email: string, password: string) => Promise<User | null>;
+  handleEmailSignUp: (email: string, password: string, displayName?: string) => Promise<User | null>;
+  handlePasswordReset: (email: string) => Promise<boolean>;
   handleSignOut: () => Promise<void>;
   authModalOpen: boolean;
   authModalRole: UserRole;
@@ -309,6 +322,71 @@ export function CampusKartProvider({ children }: { children: React.ReactNode }) 
     }
   }, [toast]);
 
+  const friendlyAuthError = (err: any): string => {
+    const code = err?.code || '';
+    if (code === 'auth/invalid-credential' || code === 'auth/wrong-password' || code === 'auth/user-not-found') {
+      return 'Incorrect email or password. Use "Create Account" if you are new.';
+    }
+    if (code === 'auth/email-already-in-use') {
+      return 'This email is already registered. Switch to Sign In or use Google.';
+    }
+    if (code === 'auth/weak-password') {
+      return 'Password must be at least 6 characters.';
+    }
+    if (code === 'auth/invalid-email') {
+      return 'Please enter a valid email address.';
+    }
+    return err?.message || 'Authentication failed. Please try again.';
+  };
+
+  const handleEmailSignIn = useCallback(
+    async (email: string, password: string): Promise<User | null> => {
+      try {
+        const cred = await signInWithEmail(email, password);
+        setAuthFallbackLink(false);
+        toast(`Signed in as ${cred.user.displayName || cred.user.email}`, 'success');
+        return cred.user;
+      } catch (err: any) {
+        toast('Sign-in failed', 'error', friendlyAuthError(err));
+        return null;
+      }
+    },
+    [toast]
+  );
+
+  const handleEmailSignUp = useCallback(
+    async (email: string, password: string, displayName?: string): Promise<User | null> => {
+      try {
+        const cred = await signUpWithEmail(email, password, displayName);
+        setAuthFallbackLink(false);
+        toast('Account created & signed in!', 'success', 'Verification email sent to your inbox.');
+        return cred.user;
+      } catch (err: any) {
+        toast('Could not create account', 'error', friendlyAuthError(err));
+        return null;
+      }
+    },
+    [toast]
+  );
+
+  const handlePasswordReset = useCallback(
+    async (email: string): Promise<boolean> => {
+      if (!email.trim()) {
+        toast('Enter your email first', 'info');
+        return false;
+      }
+      try {
+        await resetPasswordEmail(email);
+        toast('Password reset link sent', 'success', `Check ${email.trim()} inbox/spam.`);
+        return true;
+      } catch (err: any) {
+        toast('Could not send reset email', 'error', friendlyAuthError(err));
+        return false;
+      }
+    },
+    [toast]
+  );
+
   const handleSignOut = useCallback(async () => {
     await signOutUser();
     setCart([]);
@@ -416,6 +494,9 @@ export function CampusKartProvider({ children }: { children: React.ReactNode }) 
     myVendors,
     refreshMe,
     handleGoogleSignIn,
+    handleEmailSignIn,
+    handleEmailSignUp,
+    handlePasswordReset,
     handleSignOut,
     authModalOpen,
     authModalRole,

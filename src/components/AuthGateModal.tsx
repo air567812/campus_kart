@@ -16,11 +16,21 @@ export function AuthGateModal() {
     activeCollege,
     selectCollege,
     handleGoogleSignIn,
+    handleEmailSignIn,
+    handleEmailSignUp,
+    handlePasswordReset,
+    handleSignOut,
     refreshMe,
     toast,
   } = useCampusKart();
 
   const [role, setRole] = useState<UserRole>(authModalRole === 'faculty' ? 'faculty' : authModalRole === 'delivery_partner' ? 'delivery_partner' : 'student');
+  const [authMode, setAuthMode] = useState<'signin' | 'signup'>('signin');
+  const [emailInput, setEmailInput] = useState('');
+  const [passwordInput, setPasswordInput] = useState('');
+  const [nameInput, setNameInput] = useState('');
+  const [authSubmitting, setAuthSubmitting] = useState(false);
+
   const [collegeId, setCollegeId] = useState(activeCollege?.id || '');
   const [collegeIdNumber, setCollegeIdNumber] = useState('');
   const [department, setDepartment] = useState('');
@@ -43,6 +53,32 @@ export function AuthGateModal() {
   }, [authModalOpen, authModalRole, activeCollege?.id, colleges]);
 
   const targetCollege = colleges.find((c) => c.id === collegeId) || activeCollege;
+
+  const handleEmailAuthSubmit = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setError('');
+    if (!emailInput.trim() || !passwordInput) {
+      setError('Enter both email address and password.');
+      return;
+    }
+    setAuthSubmitting(true);
+    try {
+      const u =
+        authMode === 'signup'
+          ? await handleEmailSignUp(emailInput, passwordInput, nameInput)
+          : await handleEmailSignIn(emailInput, passwordInput);
+      if (u) {
+        setPasswordInput('');
+        if (role === 'vendor') {
+          closeAuthModal();
+          window.history.pushState({}, '', '/vendor');
+          window.dispatchEvent(new PopStateEvent('popstate'));
+        }
+      }
+    } finally {
+      setAuthSubmitting(false);
+    }
+  };
 
   const handleSubmitProfile = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -92,12 +128,12 @@ export function AuthGateModal() {
       title={authUser ? (isVendorMode ? 'Continue as Shop Owner' : 'Verify Your Campus Identity') : (isVendorMode ? 'Shop & Restaurant Owner Sign In' : 'Sign in to CampusKart')}
       subtitle={
         isVendorMode
-          ? 'Not from a college? Sign in with your own personal or business email ID — no College ID required'
-          : 'Verified Google account + institutional College ID required for campus isolation'
+          ? 'Sign in or create an account with ANY personal or business email — no College ID required'
+          : 'Works with ANY email ID (Email/Password works inside Android APKs & all browsers)'
       }
       maxWidth="max-w-xl"
     >
-      {/* Step 1: Google Sign-In */}
+      {/* Step 1: Email/Password OR Google Sign-In */}
       {!authUser ? (
         <div className="space-y-4">
           <div className="grid grid-cols-2 sm:grid-cols-4 gap-2">
@@ -125,25 +161,91 @@ export function AuthGateModal() {
             })}
           </div>
 
-          <div className="rounded-2xl bg-slate-50 dark:bg-slate-800/60 p-4 border border-slate-200/70 dark:border-slate-700/60 text-xs text-slate-600 dark:text-slate-300 space-y-1.5">
-            <div className="font-semibold text-slate-900 dark:text-white flex items-center gap-1.5">
-              <ShieldCheck className="h-4 w-4 text-emerald-500" />
-              {isVendorMode ? 'No college email needed for shops & restaurants' : 'Institutional verification rules'}
+          {/* Email & Password Sign In / Sign Up */}
+          <form onSubmit={handleEmailAuthSubmit} className="space-y-3 rounded-2xl border border-slate-200 dark:border-slate-800 bg-slate-50/70 dark:bg-slate-800/40 p-4">
+            <div className="grid grid-cols-2 gap-1 rounded-xl bg-slate-200/70 dark:bg-slate-900 p-1">
+              <button
+                type="button"
+                onClick={() => { setAuthMode('signin'); setError(''); }}
+                className={`rounded-lg py-1.5 text-xs font-bold transition cursor-pointer ${
+                  authMode === 'signin' ? 'bg-white dark:bg-slate-800 text-slate-900 dark:text-white shadow-sm' : 'text-slate-500'
+                }`}
+              >
+                Sign In with Email
+              </button>
+              <button
+                type="button"
+                onClick={() => { setAuthMode('signup'); setError(''); }}
+                className={`rounded-lg py-1.5 text-xs font-bold transition cursor-pointer ${
+                  authMode === 'signup' ? 'bg-white dark:bg-slate-800 text-slate-900 dark:text-white shadow-sm' : 'text-slate-500'
+                }`}
+              >
+                Create Account
+              </button>
             </div>
-            {isVendorMode ? (
-              <p>
-                Restaurants, food stalls, groceries, and stationery shops can sign in with <strong>any personal or business email</strong> (e.g., Gmail). After signing in, use <strong>+ Add Shop</strong> to submit your shop details for campus approval.
-              </p>
-            ) : (
-              <p>
-                Use your institutional Google email (e.g., <span className="font-mono font-semibold">@{exampleDomain}</span>) when available. After sign-in, enter your College ID or Faculty ID for administrator approval.
-              </p>
+
+            {authMode === 'signup' && (
+              <input
+                value={nameInput}
+                onChange={(e) => setNameInput(e.target.value)}
+                placeholder="Full Name (optional)"
+                className="w-full rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 px-3 py-2.5 text-sm outline-none focus:border-orange-500"
+              />
             )}
+
+            <input
+              type="email"
+              required
+              autoComplete="email"
+              value={emailInput}
+              onChange={(e) => setEmailInput(e.target.value)}
+              placeholder={isVendorMode ? 'shopowner@gmail.com' : `you@${exampleDomain} or any email`}
+              className="w-full rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 px-3 py-2.5 text-sm outline-none focus:border-orange-500"
+            />
+
+            <input
+              type="password"
+              required
+              minLength={6}
+              autoComplete={authMode === 'signup' ? 'new-password' : 'current-password'}
+              value={passwordInput}
+              onChange={(e) => setPasswordInput(e.target.value)}
+              placeholder="Password (min 6 characters)"
+              className="w-full rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 px-3 py-2.5 text-sm outline-none focus:border-orange-500"
+            />
+
+            {error && (
+              <div role="alert" className="text-xs text-rose-600 dark:text-rose-400 font-semibold">{error}</div>
+            )}
+
+            <Button type="submit" variant={isVendorMode ? 'indigo' : 'primary'} size="lg" className="w-full" disabled={authSubmitting}>
+              {authSubmitting
+                ? (authMode === 'signup' ? 'Creating Account...' : 'Signing In...')
+                : (authMode === 'signup' ? 'Create Account & Continue' : 'Sign In')}
+            </Button>
+
+            {authMode === 'signin' && (
+              <div className="text-right">
+                <button
+                  type="button"
+                  onClick={() => handlePasswordReset(emailInput)}
+                  className="text-[11px] font-semibold text-orange-600 dark:text-orange-400 hover:underline cursor-pointer"
+                >
+                  Forgot password?
+                </button>
+              </div>
+            )}
+          </form>
+
+          <div className="flex items-center gap-3 text-[11px] font-bold text-slate-400">
+            <div className="flex-1 h-px bg-slate-200 dark:bg-slate-800" />
+            OR
+            <div className="flex-1 h-px bg-slate-200 dark:bg-slate-800" />
           </div>
 
           <Button
-            size="lg"
-            variant={isVendorMode ? 'indigo' : 'secondary'}
+            size="md"
+            variant="outline"
             className="w-full"
             onClick={async () => {
               const u = await handleGoogleSignIn();
@@ -158,17 +260,30 @@ export function AuthGateModal() {
               <path fill="#FBBC05" d="M5.84 14.09c-.22-.66-.35-1.36-.35-2.09s.13-1.43.35-2.09V7.07H2.18C1.43 8.55 1 10.22 1 12s.43 3.45 1.18 4.93l2.85-2.22.81-.62z" />
               <path fill="#EA4335" d="M12 5.38c1.62 0 3.06.56 4.21 1.64l3.15-3.15C17.45 2.09 14.97 1 12 1 7.7 1 3.99 3.47 2.18 7.07l3.66 2.84c.87-2.6 3.3-4.53 6.16-4.53z" />
             </svg>
-            {isVendorMode ? 'Sign in with Your Email (Google)' : 'Sign in with Google'}
+            Continue with Google
           </Button>
+          <div className="text-[11px] text-center text-slate-500 flex items-center justify-center gap-1.5">
+            <ShieldCheck className="h-3.5 w-3.5 text-emerald-500" />
+            {isVendorMode ? 'No college email or ID needed for shops.' : 'Students/faculty submit College ID after login.'}
+          </div>
         </div>
       ) : (
         <form onSubmit={handleSubmitProfile} className="space-y-4">
-          <div className="flex items-center gap-3 rounded-2xl bg-emerald-50 dark:bg-emerald-500/10 border border-emerald-200/70 dark:border-emerald-500/20 p-3">
-            <CheckCircle2 className="h-5 w-5 text-emerald-600 dark:text-emerald-400 shrink-0" />
-            <div className="text-xs">
-              <div className="font-bold text-emerald-950 dark:text-emerald-100">{authUser.displayName || authUser.email}</div>
-              <div className="text-emerald-700 dark:text-emerald-300">{authUser.email}</div>
+          <div className="flex items-center justify-between gap-3 rounded-2xl bg-emerald-50 dark:bg-emerald-500/10 border border-emerald-200/70 dark:border-emerald-500/20 p-3">
+            <div className="flex items-center gap-3 min-w-0">
+              <CheckCircle2 className="h-5 w-5 text-emerald-600 dark:text-emerald-400 shrink-0" />
+              <div className="text-xs min-w-0">
+                <div className="font-bold text-emerald-950 dark:text-emerald-100 truncate">{authUser.displayName || authUser.email}</div>
+                <div className="text-emerald-700 dark:text-emerald-300 truncate">{authUser.email}</div>
+              </div>
             </div>
+            <button
+              type="button"
+              onClick={handleSignOut}
+              className="shrink-0 text-[11px] font-bold text-emerald-800 dark:text-emerald-200 hover:underline cursor-pointer"
+            >
+              Switch ID
+            </button>
           </div>
 
           <div className="grid grid-cols-2 sm:grid-cols-4 gap-2">
