@@ -47,17 +47,19 @@ export function ContactOtpGate({ appName, role, subtitle, children }: ContactOtp
     toast,
   } = useCampusKart();
 
-  // Real Email verification (Firebase inbox link + optional Resend/SendGrid OTP)
+  // Email verification (Sandbox OTP, live Resend/SendGrid OTP, or real Firebase inbox link)
   const [emailLinkSent, setEmailLinkSent] = useState(false);
   const [emailOtpSent, setEmailOtpSent] = useState(false);
   const [emailCode, setEmailCode] = useState('');
+  const [emailSandboxCode, setEmailSandboxCode] = useState('');
   const [emailCooldown, setEmailCooldown] = useState(0);
   const [emailBusy, setEmailBusy] = useState(false);
 
-  // Real Phone SMS OTP (MSG91 / Twilio) or Save Phone while gateway pending
+  // Phone verification (Sandbox OTP or live MSG91/Twilio SMS OTP)
   const [phoneInput, setPhoneInput] = useState('');
   const [phoneOtpSent, setPhoneOtpSent] = useState(false);
   const [phoneCode, setPhoneCode] = useState('');
+  const [phoneSandboxCode, setPhoneSandboxCode] = useState('');
   const [phoneCooldown, setPhoneCooldown] = useState(0);
   const [phoneBusy, setPhoneBusy] = useState(false);
 
@@ -82,8 +84,10 @@ export function ContactOtpGate({ appName, role, subtitle, children }: ContactOtp
     setEmailLinkSent(false);
     setEmailOtpSent(false);
     setEmailCode('');
+    setEmailSandboxCode('');
     setPhoneOtpSent(false);
     setPhoneCode('');
+    setPhoneSandboxCode('');
   }, [authUser?.uid]);
 
   if (authLoading) {
@@ -113,16 +117,16 @@ export function ContactOtpGate({ appName, role, subtitle, children }: ContactOtp
           </h1>
           <p className="mt-2 text-sm text-slate-600 dark:text-slate-400 leading-relaxed">
             {subtitle ||
-              'Sign in and confirm both your real Email ID and +91 Mobile Number before opening this app.'}
+              'Sign in and confirm both your Email ID and +91 Mobile Number via 6-digit OTP before opening this app.'}
           </p>
           <div className="mt-5 rounded-2xl bg-slate-50 dark:bg-slate-800/60 border border-slate-200/80 dark:border-slate-700/60 p-4 space-y-2 text-xs text-slate-600 dark:text-slate-300">
             <div className="flex items-center gap-2">
               <Mail className="w-4 h-4 text-orange-500 shrink-0" />
-              <span>Step 1: Real Email verification (inbox link or Google)</span>
+              <span>Step 1: Verify your Email ID via 6-digit OTP (or Google/link)</span>
             </div>
             <div className="flex items-center gap-2">
               <Phone className="w-4 h-4 text-orange-500 shrink-0" />
-              <span>Step 2: Mobile Number (+91 SMS OTP when live gateway is active)</span>
+              <span>Step 2: Verify your +91 Mobile Number via 6-digit OTP</span>
             </div>
           </div>
           <button
@@ -165,42 +169,26 @@ export function ContactOtpGate({ appName, role, subtitle, children }: ContactOtp
     );
   }
 
+  const sandboxMode = Boolean(otpStatus.sandboxAllowed);
+  const canUseEmailOtp = Boolean(otpStatus.emailProviderConfigured || sandboxMode);
+  const canUsePhoneOtp = Boolean(otpStatus.smsProviderConfigured || sandboxMode);
+
   const canEnter = Boolean(otpStatus.canEnterApp ?? otpStatus.fullyVerified);
   if (canEnter) {
-    return (
-      <>
-        {!otpStatus.phoneOtpVerified && otpStatus.phoneSaved && (
-          <div className="max-w-7xl mx-auto px-3 sm:px-6 pt-3">
-            <div className="flex flex-wrap items-center justify-between gap-2 rounded-2xl border border-amber-300/80 dark:border-amber-700/60 bg-amber-50 dark:bg-amber-950/35 px-4 py-2 text-xs text-amber-900 dark:text-amber-200">
-              <div className="flex items-center gap-2">
-                <AlertTriangle className="w-3.5 h-3.5 shrink-0 text-amber-600 dark:text-amber-400" />
-                <span>
-                  <strong>Email Verified</strong> ({otpStatus.verifiedEmail}) · Mobile saved (<strong>{otpStatus.verifiedPhone}</strong>) — SMS OTP verification will activate once MSG91 or Twilio is connected.
-                </span>
-              </div>
-              <span className="rounded-full bg-amber-200/80 dark:bg-amber-800/60 px-2 py-0.5 text-[10px] font-bold uppercase tracking-wide shrink-0">
-                SMS Gateway Pending
-              </span>
-            </div>
-          </div>
-        )}
-        {children}
-      </>
-    );
+    return <>{children}</>;
   }
 
   const completedSteps =
     (otpStatus.emailOtpVerified ? 1 : 0) +
-    (otpStatus.phoneOtpVerified || (!otpStatus.smsProviderConfigured && otpStatus.phoneSaved) ? 1 : 0);
+    (otpStatus.phoneOtpVerified || (!canUsePhoneOtp && otpStatus.phoneSaved) ? 1 : 0);
 
-  // Step 1A: Send REAL verification link to user's actual email inbox via Firebase Auth
   const handleSendRealEmailLink = async () => {
     setEmailBusy(true);
     try {
       await sendVerificationEmail();
       setEmailLinkSent(true);
       setEmailCooldown(45);
-      toast('Real verification email sent!', 'success', `Open ${authUser.email} (check Spam too) and click the link.`);
+      toast('Verification email sent!', 'success', `Open ${authUser.email} (check Spam too) and click the link.`);
     } catch (err: any) {
       toast('Could not send verification email', 'error', err?.message || 'Try again in a moment.');
     } finally {
@@ -208,7 +196,6 @@ export function ContactOtpGate({ appName, role, subtitle, children }: ContactOtp
     }
   };
 
-  // Step 1B: Reload Firebase token & sync real email_verified state to backend
   const handleCheckEmailVerified = async () => {
     setEmailBusy(true);
     try {
@@ -232,7 +219,6 @@ export function ContactOtpGate({ appName, role, subtitle, children }: ContactOtp
     }
   };
 
-  // Step 2 (when SMS gateway is not configured yet): save real +91 mobile honestly so user is not locked out
   const handleSavePhoneAndContinue = async () => {
     const clean = phoneInput.replace(/\D/g, '').slice(-10);
     if (clean.length !== 10) {
@@ -247,11 +233,7 @@ export function ContactOtpGate({ appName, role, subtitle, children }: ContactOtp
       });
       setOtpStatus(res.otpStatus);
       await refreshMe();
-      if (res.otpStatus.canEnterApp) {
-        toast(`Mobile saved (+91${clean})`, 'success', 'Opening app — SMS OTP will activate once MSG91/Twilio is connected.');
-      } else {
-        toast(`Mobile saved (+91${clean})`, 'info', 'Now complete Step 1 (Real Email Verification) to open the app.');
-      }
+      toast(`Mobile saved (+91${clean})`, 'success');
     } catch (err: any) {
       toast('Could not save mobile number', 'error', err?.message);
     } finally {
@@ -274,12 +256,22 @@ export function ContactOtpGate({ appName, role, subtitle, children }: ContactOtp
       });
       if (channel === 'email') {
         setEmailOtpSent(true);
-        setEmailCooldown(30);
-        toast('Email OTP sent', 'success', `Check your inbox at ${res.target}`);
+        setEmailCooldown(15);
+        setEmailSandboxCode(res.sandboxOtp || '');
+        toast(
+          res.mode === 'sandbox' ? 'Sandbox Email OTP generated' : 'Email OTP sent',
+          'info',
+          res.mode === 'sandbox' ? 'Use the Sandbox OTP displayed below.' : `Sent to ${res.target}`
+        );
       } else {
         setPhoneOtpSent(true);
-        setPhoneCooldown(30);
-        toast('SMS OTP sent', 'success', `Enter the 6-digit SMS code sent to ${res.target}`);
+        setPhoneCooldown(15);
+        setPhoneSandboxCode(res.sandboxOtp || '');
+        toast(
+          res.mode === 'sandbox' ? 'Sandbox Phone OTP generated' : 'SMS OTP sent',
+          'info',
+          res.mode === 'sandbox' ? 'Use the Sandbox OTP displayed below.' : `Sent to ${res.target}`
+        );
       }
     } catch (err: any) {
       toast(`Could not send ${channel} OTP`, 'error', err?.message);
@@ -305,9 +297,11 @@ export function ContactOtpGate({ appName, role, subtitle, children }: ContactOtp
       setOtpStatus(res.otpStatus);
       if (channel === 'email') {
         setEmailCode('');
+        setEmailSandboxCode('');
         toast('Email ID verified!', 'success');
       } else {
         setPhoneCode('');
+        setPhoneSandboxCode('');
         toast('Phone number verified!', 'success');
       }
       if (res.otpStatus.canEnterApp) {
@@ -328,17 +322,19 @@ export function ContactOtpGate({ appName, role, subtitle, children }: ContactOtp
         <div>
           <div className="inline-flex items-center gap-1.5 rounded-full bg-orange-500/10 text-orange-600 dark:text-orange-400 px-3 py-1 text-xs font-bold mb-3">
             <ShieldCheck className="w-3.5 h-3.5" />
-            Real Identity Verification · {completedSteps}/2 Done
+            {sandboxMode && (!otpStatus.smsProviderConfigured || !otpStatus.emailProviderConfigured)
+              ? `Sandbox OTP Verification · ${completedSteps}/2 Done`
+              : `OTP Verification · ${completedSteps}/2 Done`}
           </div>
           <h1 className="text-2xl font-extrabold text-slate-900 dark:text-white tracking-tight">
             Verify Email &amp; Phone to Open {appName}
           </h1>
           <p className="mt-1.5 text-sm text-slate-600 dark:text-slate-400">
-            Signed in as <span className="font-semibold text-slate-800 dark:text-slate-200">{authUser.email}</span>. Fake/sandbox OTP codes are disabled.
+            Signed in as <span className="font-semibold text-slate-800 dark:text-slate-200">{authUser.email}</span>. Confirm both steps below to continue.
           </p>
         </div>
 
-        {/* Crisp Progress Bar */}
+        {/* Progress Bar */}
         <div className="mt-5 h-2 rounded-full bg-slate-200 dark:bg-slate-800 overflow-hidden">
           <div
             className="h-full rounded-full bg-gradient-to-r from-orange-500 to-emerald-500 transition-all duration-500"
@@ -346,8 +342,17 @@ export function ContactOtpGate({ appName, role, subtitle, children }: ContactOtp
           />
         </div>
 
+        {sandboxMode && (!otpStatus.smsProviderConfigured || !otpStatus.emailProviderConfigured) && (
+          <div className="mt-4 flex items-start gap-2.5 rounded-2xl border border-amber-300 bg-amber-50 dark:border-amber-700/70 dark:bg-amber-950/40 px-4 py-3 text-xs text-amber-950 dark:text-amber-200">
+            <AlertTriangle className="w-4 h-4 shrink-0 mt-0.5 text-amber-600 dark:text-amber-400" />
+            <div>
+              <span className="font-bold">Sandbox OTP Mode Active:</span> Generated 6-digit OTP codes appear directly on screen for testing because live SMS/Email gateways are not connected yet.
+            </div>
+          </div>
+        )}
+
         <div className="mt-6 space-y-4">
-          {/* Step 1: REAL Email Verification */}
+          {/* Step 1: Email Verification */}
           <div
             className={`rounded-2xl border p-4 sm:p-5 transition ${
               otpStatus.emailOtpVerified
@@ -368,7 +373,7 @@ export function ContactOtpGate({ appName, role, subtitle, children }: ContactOtp
                 </div>
                 <div className="min-w-0">
                   <div className="text-sm font-bold text-slate-900 dark:text-white">
-                    1. Real Email ID Verification
+                    1. Email ID Verification
                   </div>
                   <div className="text-xs text-slate-600 dark:text-slate-400 truncate">
                     {otpStatus.verifiedEmail || authUser.email}
@@ -384,7 +389,7 @@ export function ContactOtpGate({ appName, role, subtitle, children }: ContactOtp
 
             {!otpStatus.emailOtpVerified && (
               <div className="mt-4 space-y-3">
-                {otpStatus.emailProviderConfigured ? (
+                {canUseEmailOtp ? (
                   <>
                     <div className="flex flex-wrap gap-2">
                       <button
@@ -393,7 +398,15 @@ export function ContactOtpGate({ appName, role, subtitle, children }: ContactOtp
                         onClick={() => sendOtp('email')}
                         className="rounded-xl bg-slate-900 dark:bg-white text-white dark:text-slate-900 px-3.5 py-2 text-xs font-bold hover:opacity-90 disabled:opacity-50 transition cursor-pointer"
                       >
-                        {emailCooldown > 0 ? `Resend (${emailCooldown}s)` : emailOtpSent ? 'Resend Email OTP' : 'Send 6-Digit Email OTP'}
+                        {emailBusy && !emailOtpSent
+                          ? 'Generating...'
+                          : emailCooldown > 0
+                          ? `Resend (${emailCooldown}s)`
+                          : emailOtpSent
+                          ? 'Resend Email OTP'
+                          : otpStatus.emailProviderConfigured
+                          ? 'Send Email OTP'
+                          : 'Send Sandbox Email OTP'}
                       </button>
                       <button
                         type="button"
@@ -401,67 +414,85 @@ export function ContactOtpGate({ appName, role, subtitle, children }: ContactOtp
                         onClick={handleSendRealEmailLink}
                         className="rounded-xl border border-slate-300 dark:border-slate-600 px-3.5 py-2 text-xs font-semibold text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-800 transition cursor-pointer"
                       >
-                        Or Send Verification Link
+                        Or Send Real Inbox Link
                       </button>
                     </div>
-                    {emailOtpSent && (
-                      <div className="flex flex-col sm:flex-row gap-2">
-                        <input
-                          type="text"
-                          inputMode="numeric"
-                          maxLength={6}
-                          placeholder="Enter 6-digit Email OTP"
-                          value={emailCode}
-                          onChange={(e) => setEmailCode(e.target.value.replace(/\D/g, '').slice(0, 6))}
-                          className="flex-1 rounded-xl border border-slate-300 dark:border-slate-600 bg-white dark:bg-slate-900 px-3.5 py-2.5 text-sm font-mono tracking-widest text-slate-900 dark:text-white focus:outline-none focus:ring-2 focus:ring-orange-500"
-                        />
-                        <button
-                          type="button"
-                          disabled={emailBusy || emailCode.length !== 6}
-                          onClick={() => verifyOtp('email')}
-                          className="rounded-xl bg-orange-600 hover:bg-orange-700 text-white px-5 py-2.5 text-sm font-bold disabled:opacity-50 transition cursor-pointer"
-                        >
-                          Verify Email
-                        </button>
-                      </div>
-                    )}
-                  </>
-                ) : (
-                  <div className="space-y-2.5">
-                    <p className="text-xs text-slate-600 dark:text-slate-300 leading-relaxed">
-                      We will send a real verification link to <strong>{authUser.email}</strong>. Open your inbox (or spam folder), click the link, then tap <strong>I&apos;ve Verified</strong>.
-                    </p>
-                    <div className="flex flex-wrap gap-2">
-                      <button
-                        type="button"
-                        disabled={emailBusy || emailCooldown > 0}
-                        onClick={handleSendRealEmailLink}
-                        className="inline-flex items-center gap-1.5 rounded-xl bg-slate-900 dark:bg-white text-white dark:text-slate-900 px-4 py-2.5 text-xs font-bold hover:opacity-90 disabled:opacity-50 transition cursor-pointer"
-                      >
-                        <ExternalLink className="w-3.5 h-3.5" />
-                        {emailCooldown > 0
-                          ? `Resend Link (${emailCooldown}s)`
-                          : emailLinkSent
-                          ? 'Resend Verification Email'
-                          : 'Send Verification Email'}
-                      </button>
+                    {emailLinkSent && (
                       <button
                         type="button"
                         disabled={emailBusy}
                         onClick={handleCheckEmailVerified}
-                        className="inline-flex items-center gap-1.5 rounded-xl bg-orange-600 hover:bg-orange-700 text-white px-4 py-2.5 text-xs font-bold disabled:opacity-50 transition cursor-pointer"
+                        className="text-xs font-bold text-orange-600 hover:underline cursor-pointer"
                       >
-                        <RefreshCw className={`w-3.5 h-3.5 ${emailBusy ? 'animate-spin' : ''}`} />
-                        I&apos;ve Verified — Check Now
+                        I&apos;ve clicked the inbox link — Check Now
                       </button>
-                    </div>
+                    )}
+                    {emailOtpSent && (
+                      <div className="space-y-2.5">
+                        {emailSandboxCode && (
+                          <div className="rounded-xl bg-amber-100 dark:bg-amber-900/45 border border-amber-300 dark:border-amber-700 px-3 py-2 text-xs text-amber-950 dark:text-amber-100 flex items-center justify-between gap-2">
+                            <span>
+                              Sandbox Email OTP:{' '}
+                              <strong className="font-mono text-sm tracking-widest">{emailSandboxCode}</strong>
+                            </span>
+                            <button
+                              type="button"
+                              onClick={() => setEmailCode(emailSandboxCode)}
+                              className="font-bold underline cursor-pointer shrink-0"
+                            >
+                              Auto-fill
+                            </button>
+                          </div>
+                        )}
+                        <div className="flex flex-col sm:flex-row gap-2">
+                          <input
+                            type="text"
+                            inputMode="numeric"
+                            maxLength={6}
+                            placeholder="Enter 6-digit Email OTP"
+                            value={emailCode}
+                            onChange={(e) => setEmailCode(e.target.value.replace(/\D/g, '').slice(0, 6))}
+                            className="flex-1 rounded-xl border border-slate-300 dark:border-slate-600 bg-white dark:bg-slate-900 px-3.5 py-2.5 text-sm font-mono tracking-widest text-slate-900 dark:text-white focus:outline-none focus:ring-2 focus:ring-orange-500"
+                          />
+                          <button
+                            type="button"
+                            disabled={emailBusy || emailCode.length !== 6}
+                            onClick={() => verifyOtp('email')}
+                            className="rounded-xl bg-orange-600 hover:bg-orange-700 text-white px-5 py-2.5 text-sm font-bold disabled:opacity-50 transition cursor-pointer"
+                          >
+                            Verify Email
+                          </button>
+                        </div>
+                      </div>
+                    )}
+                  </>
+                ) : (
+                  <div className="flex flex-wrap gap-2">
+                    <button
+                      type="button"
+                      disabled={emailBusy || emailCooldown > 0}
+                      onClick={handleSendRealEmailLink}
+                      className="inline-flex items-center gap-1.5 rounded-xl bg-slate-900 dark:bg-white text-white dark:text-slate-900 px-4 py-2.5 text-xs font-bold hover:opacity-90 disabled:opacity-50 transition cursor-pointer"
+                    >
+                      <ExternalLink className="w-3.5 h-3.5" />
+                      {emailCooldown > 0 ? `Resend (${emailCooldown}s)` : 'Send Verification Email'}
+                    </button>
+                    <button
+                      type="button"
+                      disabled={emailBusy}
+                      onClick={handleCheckEmailVerified}
+                      className="inline-flex items-center gap-1.5 rounded-xl bg-orange-600 hover:bg-orange-700 text-white px-4 py-2.5 text-xs font-bold disabled:opacity-50 transition cursor-pointer"
+                    >
+                      <RefreshCw className={`w-3.5 h-3.5 ${emailBusy ? 'animate-spin' : ''}`} />
+                      I&apos;ve Verified — Check Now
+                    </button>
                   </div>
                 )}
               </div>
             )}
           </div>
 
-          {/* Step 2: REAL Phone SMS OTP (or honest Save Mobile + Continue when SMS gateway pending) */}
+          {/* Step 2: Phone Number OTP */}
           <div
             className={`rounded-2xl border p-4 sm:p-5 transition ${
               otpStatus.phoneOtpVerified
@@ -482,14 +513,14 @@ export function ContactOtpGate({ appName, role, subtitle, children }: ContactOtp
                 </div>
                 <div className="min-w-0">
                   <div className="text-sm font-bold text-slate-900 dark:text-white">
-                    2. Phone Number (+91)
+                    2. Phone Number Verification (+91)
                   </div>
                   <div className="text-xs text-slate-600 dark:text-slate-400 truncate">
                     {otpStatus.phoneOtpVerified
                       ? otpStatus.verifiedPhone
                       : otpStatus.smsProviderConfigured
-                      ? 'Real SMS OTP verification required'
-                      : 'Save your mobile number to continue (SMS OTP pending gateway)'}
+                      ? 'Enter your +91 mobile for SMS OTP'
+                      : 'Enter your 10-digit Indian mobile number'}
                   </div>
                 </div>
               </div>
@@ -517,7 +548,7 @@ export function ContactOtpGate({ appName, role, subtitle, children }: ContactOtp
                       className="flex-1 px-3 py-2.5 text-sm bg-transparent text-slate-900 dark:text-white focus:outline-none"
                     />
                   </div>
-                  {otpStatus.smsProviderConfigured ? (
+                  {canUsePhoneOtp ? (
                     <button
                       type="button"
                       disabled={phoneBusy || phoneCooldown > 0 || phoneInput.replace(/\D/g, '').length < 10}
@@ -529,8 +560,10 @@ export function ContactOtpGate({ appName, role, subtitle, children }: ContactOtp
                         : phoneCooldown > 0
                         ? `Resend (${phoneCooldown}s)`
                         : phoneOtpSent
-                        ? 'Resend SMS OTP'
-                        : 'Send SMS OTP'}
+                        ? 'Resend OTP'
+                        : otpStatus.smsProviderConfigured
+                        ? 'Send SMS OTP'
+                        : 'Send Sandbox OTP'}
                     </button>
                   ) : (
                     <button
@@ -544,34 +577,42 @@ export function ContactOtpGate({ appName, role, subtitle, children }: ContactOtp
                   )}
                 </div>
 
-                {!otpStatus.smsProviderConfigured && (
-                  <div className="flex items-start gap-2 rounded-xl border border-amber-300 bg-amber-50 dark:border-amber-700/70 dark:bg-amber-950/40 px-3 py-2.5 text-[11px] text-amber-950 dark:text-amber-200">
-                    <AlertTriangle className="w-3.5 h-3.5 shrink-0 mt-0.5 text-amber-600 dark:text-amber-400" />
-                    <span>
-                      No fake OTP codes are used. Save your real <strong>+91</strong> number above to access the app now; live SMS OTP turns on automatically once <strong>MSG91</strong> or <strong>Twilio</strong> keys are connected.
-                    </span>
-                  </div>
-                )}
-
-                {otpStatus.smsProviderConfigured && phoneOtpSent && (
-                  <div className="flex flex-col sm:flex-row gap-2">
-                    <input
-                      type="text"
-                      inputMode="numeric"
-                      maxLength={6}
-                      placeholder="Enter 6-digit SMS OTP"
-                      value={phoneCode}
-                      onChange={(e) => setPhoneCode(e.target.value.replace(/\D/g, '').slice(0, 6))}
-                      className="flex-1 rounded-xl border border-slate-300 dark:border-slate-600 bg-white dark:bg-slate-900 px-3.5 py-2.5 text-sm font-mono tracking-widest text-slate-900 dark:text-white focus:outline-none focus:ring-2 focus:ring-orange-500"
-                    />
-                    <button
-                      type="button"
-                      disabled={phoneBusy || phoneCode.length !== 6}
-                      onClick={() => verifyOtp('phone')}
-                      className="rounded-xl bg-orange-600 hover:bg-orange-700 text-white px-5 py-2.5 text-sm font-bold disabled:opacity-50 transition cursor-pointer"
-                    >
-                      {phoneBusy ? 'Verifying...' : 'Verify Phone'}
-                    </button>
+                {canUsePhoneOtp && phoneOtpSent && (
+                  <div className="space-y-2.5">
+                    {phoneSandboxCode && (
+                      <div className="rounded-xl bg-amber-100 dark:bg-amber-900/45 border border-amber-300 dark:border-amber-700 px-3 py-2 text-xs text-amber-950 dark:text-amber-100 flex items-center justify-between gap-2">
+                        <span>
+                          Sandbox Phone OTP:{' '}
+                          <strong className="font-mono text-sm tracking-widest">{phoneSandboxCode}</strong>
+                        </span>
+                        <button
+                          type="button"
+                          onClick={() => setPhoneCode(phoneSandboxCode)}
+                          className="font-bold underline cursor-pointer shrink-0"
+                        >
+                          Auto-fill
+                        </button>
+                      </div>
+                    )}
+                    <div className="flex flex-col sm:flex-row gap-2">
+                      <input
+                        type="text"
+                        inputMode="numeric"
+                        maxLength={6}
+                        placeholder="Enter 6-digit Phone OTP"
+                        value={phoneCode}
+                        onChange={(e) => setPhoneCode(e.target.value.replace(/\D/g, '').slice(0, 6))}
+                        className="flex-1 rounded-xl border border-slate-300 dark:border-slate-600 bg-white dark:bg-slate-900 px-3.5 py-2.5 text-sm font-mono tracking-widest text-slate-900 dark:text-white focus:outline-none focus:ring-2 focus:ring-orange-500"
+                      />
+                      <button
+                        type="button"
+                        disabled={phoneBusy || phoneCode.length !== 6}
+                        onClick={() => verifyOtp('phone')}
+                        className="rounded-xl bg-orange-600 hover:bg-orange-700 text-white px-5 py-2.5 text-sm font-bold disabled:opacity-50 transition cursor-pointer"
+                      >
+                        {phoneBusy ? 'Verifying...' : 'Verify Phone'}
+                      </button>
+                    </div>
                   </div>
                 )}
               </div>
