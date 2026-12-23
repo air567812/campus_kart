@@ -74,10 +74,32 @@
         "favoriteVendors": { "type": "array" },
         "emergencyContact": { "type": "string", "maxLength": 60 },
         "deliveryMode": { "type": "string", "maxLength": 30 },
+        "emailOtpVerified": { "type": "boolean" },
+        "phoneOtpVerified": { "type": "boolean" },
+        "verifiedEmail": { "type": "string", "maxLength": 160 },
+        "verifiedPhone": { "type": "string", "maxLength": 30 },
         "createdAt": { "type": "string" },
         "updatedAt": { "type": "string" }
       },
       "required": ["uid", "email", "collegeId", "role", "verificationStatus"]
+    },
+    "OtpChallenge": {
+      "title": "OtpChallenge",
+      "description": "Server-only salted SHA-256 OTP challenge records for mandatory email and phone verification.",
+      "type": "object",
+      "properties": {
+        "uid": { "type": "string", "maxLength": 128 },
+        "channel": { "type": "string", "maxLength": 16 },
+        "target": { "type": "string", "maxLength": 160 },
+        "salt": { "type": "string", "maxLength": 64 },
+        "otpHash": { "type": "string", "maxLength": 128 },
+        "expiresAt": { "type": "number" },
+        "attempts": { "type": "number" },
+        "maxAttempts": { "type": "number" },
+        "verified": { "type": "boolean" },
+        "mode": { "type": "string", "maxLength": 20 }
+      },
+      "required": ["uid", "channel", "target", "otpHash", "expiresAt"]
     },
     "Vendor": {
       "title": "Vendor",
@@ -299,6 +321,9 @@
         "id": { "type": "string", "maxLength": 64 },
         "collegeId": { "type": "string", "maxLength": 64 },
         "ownerId": { "type": "string", "maxLength": 128 },
+        "orderId": { "type": "string", "maxLength": 64 },
+        "orderNumber": { "type": "string", "maxLength": 40 },
+        "againstRole": { "type": "string", "maxLength": 30 },
         "category": { "type": "string", "maxLength": 40 },
         "priority": { "type": "string", "maxLength": 20 },
         "subject": { "type": "string", "maxLength": 140 },
@@ -341,6 +366,7 @@
     "/colleges/{collegeId}": { "schema": "College", "description": "Registered college tenants" },
     "/campusLocations/{locationId}": { "schema": "CampusLocation", "description": "Campus hostels, buildings, and drop points" },
     "/userProfiles/{uid}": { "schema": "UserProfile", "description": "Authenticated user profiles with tenant and role" },
+    "/otpChallenges/{challengeId}": { "schema": "OtpChallenge", "description": "Server-only hashed OTP verification challenges" },
     "/vendors/{vendorId}": { "schema": "Vendor", "description": "Public vendor storefronts per college" },
     "/vendorSecrets/{vendorId}": { "schema": "VendorSecret", "description": "Server-only vendor bank/UPI payout secrets" },
     "/products/{productId}": { "schema": "Product", "description": "Vendor product catalog per college" },

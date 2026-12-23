@@ -624,6 +624,259 @@ app.get('/api/events', async (req, res) => {
   }
 });
 
+// ==========================================
+// MANDATORY EMAIL + PHONE OTP VERIFICATION
+// ==========================================
+const otpSendLimiter = rateLimit(12, 60_000);
+const otpVerifyLimiter = rateLimit(20, 60_000);
+
+function getOtpStatus(profile, authUser) {
+  const emailOtpVerified = Boolean(profile?.emailOtpVerified === true);
+  const phoneOtpVerified = Boolean(profile?.phoneOtpVerified === true);
+  return {
+    emailOtpVerified,
+    phoneOtpVerified,
+    verifiedEmail: profile?.verifiedEmail || authUser?.email || '',
+    verifiedPhone: profile?.verifiedPhone || profile?.phone || '',
+    fullyVerified: emailOtpVerified && phoneOtpVerified,
+    emailProviderConfigured: Boolean(process.env.RESEND_API_KEY || process.env.SENDGRID_API_KEY),
+    smsProviderConfigured: Boolean(
+      (process.env.MSG91_AUTH_KEY && process.env.MSG91_TEMPLATE_ID) ||
+      (process.env.TWILIO_ACCOUNT_SID && process.env.TWILIO_AUTH_TOKEN && process.env.TWILIO_PHONE_NUMBER)
+    ),
+  };
+}
+
+function requireOtpVerified(req, res, next) {
+  const otp = getOtpStatus(req.profile, req.authUser);
+  if (!otp.fullyVerified) {
+    return res.status(403).json({
+      error: 'Please verify both your Email ID and Phone Number via OTP before using this feature.',
+      code: 'OTP_REQUIRED',
+      otpStatus: otp,
+    });
+  }
+  return next();
+}
+
+function hashOtp(code, salt) {
+  return crypto.createHash('sha256').update(`${salt}:${code}`).digest('hex');
+}
+
+function normalizePhone(raw = '') {
+  const digits = String(raw).replace(/\D/g, '');
+  if (digits.length === 10) return `+91${digits}`;
+  if (digits.length === 12 && digits.startsWith('91')) return `+${digits}`;
+  if (digits.length >= 10 && digits.length <= 15) return `+${digits}`;
+  return '';
+}
+
+async function deliverEmailOtp(toEmail, code) {
+  if (process.env.RESEND_API_KEY) {
+    const r = await fetch('https://api.resend.com/emails', {
+      method: 'POST',
+      headers: {
+        Authorization: `Bearer ${process.env.RESEND_API_KEY}`,
+        'Content-Type': 'application/json',
+      },
+      body: JSON.stringify({
+        from: process.env.OTP_FROM_EMAIL || 'CampusKart <noreply@campuskart.in>',
+        to: [toEmail],
+        subject: `Your CampusKart Verification OTP: ${code}`,
+        html: `<p>Your CampusKart email verification code is <strong>${code}</strong>. It expires in 10 minutes.</p>`,
+      }),
+    });
+    if (!r.ok) throw new Error('Email provider rejected OTP delivery.');
+    return { mode: 'live' };
+  }
+  if (process.env.SENDGRID_API_KEY) {
+    const r = await fetch('https://api.sendgrid.com/v3/mail/send', {
+      method: 'POST',
+      headers: {
+        Authorization: `Bearer ${process.env.SENDGRID_API_KEY}`,
+        'Content-Type': 'application/json',
+      },
+      body: JSON.stringify({
+        personalizations: [{ to: [{ email: toEmail }] }],
+        from: { email: process.env.OTP_FROM_EMAIL || 'noreply@campuskart.in', name: 'CampusKart' },
+        subject: `Your CampusKart Verification OTP: ${code}`,
+        content: [{ type: 'text/plain', value: `Your CampusKart email verification code is ${code}. Valid for 10 minutes.` }],
+      }),
+    });
+    if (!r.ok) throw new Error('SendGrid rejected OTP delivery.');
+    return { mode: 'live' };
+  }
+  return { mode: 'sandbox' };
+}
+
+async function deliverSmsOtp(phoneE164, code) {
+  if (process.env.MSG91_AUTH_KEY && process.env.MSG91_TEMPLATE_ID) {
+    const mobile = phoneE164.replace(/\D/g, '');
+    const r = await fetch(`https://control.msg91.com/api/v5/otp?template_id=${encodeURIComponent(process.env.MSG91_TEMPLATE_ID)}&mobile=${encodeURIComponent(mobile)}&otp=${encodeURIComponent(code)}`, {
+      method: 'POST',
+      headers: { authkey: process.env.MSG91_AUTH_KEY, 'Content-Type': 'application/json' },
+    });
+    if (!r.ok) throw new Error('MSG91 rejected SMS OTP delivery.');
+    return { mode: 'live' };
+  }
+  if (process.env.TWILIO_ACCOUNT_SID && process.env.TWILIO_AUTH_TOKEN && process.env.TWILIO_PHONE_NUMBER) {
+    const authHdr = Buffer.from(`${process.env.TWILIO_ACCOUNT_SID}:${process.env.TWILIO_AUTH_TOKEN}`).toString('base64');
+    const body = new URLSearchParams({
+      To: phoneE164,
+      From: process.env.TWILIO_PHONE_NUMBER,
+      Body: `Your CampusKart verification OTP is ${code}. Valid for 10 minutes.`,
+    });
+    const r = await fetch(`https://api.twilio.com/2010-04-01/Accounts/${encodeURIComponent(process.env.TWILIO_ACCOUNT_SID)}/Messages.json`, {
+      method: 'POST',
+      headers: { Authorization: `Basic ${authHdr}`, 'Content-Type': 'application/x-www-form-urlencoded' },
+      body: body.toString(),
+    });
+    if (!r.ok) throw new Error('Twilio rejected SMS OTP delivery.');
+    return { mode: 'live' };
+  }
+  return { mode: 'sandbox' };
+}
+
+app.post('/api/auth/otp/send', otpSendLimiter, requireAuth, async (req, res) => {
+  try {
+    const uid = req.authUser.uid;
+    const channel = req.body.channel === 'phone' ? 'phone' : 'email';
+    let target = '';
+    if (channel === 'email') {
+      target = String(req.authUser.email || req.body.target || '').trim().toLowerCase();
+      if (!target || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(target)) {
+        return res.status(400).json({ error: 'Valid email address required.' });
+      }
+      if (req.authUser.email && target !== req.authUser.email.toLowerCase()) {
+        return res.status(400).json({ error: 'Email OTP must match your signed-in account email.' });
+      }
+    } else {
+      target = normalizePhone(req.body.target);
+      if (!target) {
+        return res.status(400).json({ error: 'Enter a valid 10-digit mobile number (e.g. 9876543210).' });
+      }
+    }
+
+    const code = String(crypto.randomInt(100000, 999999));
+    const salt = crypto.randomBytes(16).toString('hex');
+    const otpHash = hashOtp(code, salt);
+    const expiresAt = Date.now() + 10 * 60_000;
+
+    const delivery = channel === 'email' ? await deliverEmailOtp(target, code) : await deliverSmsOtp(target, code);
+
+    await db.collection('otpChallenges').doc(`${uid}_${channel}`).set({
+      uid,
+      channel,
+      target,
+      salt,
+      otpHash,
+      expiresAt,
+      attempts: 0,
+      maxAttempts: 5,
+      verified: false,
+      mode: delivery.mode,
+      updatedAt: nowIso(),
+    });
+
+    const resp = {
+      ok: true,
+      channel,
+      target,
+      mode: delivery.mode,
+      expiresInSec: 600,
+    };
+    if (delivery.mode === 'sandbox') {
+      resp.sandboxOtp = code;
+      resp.notice = channel === 'email'
+        ? 'Live Email OTP provider not configured yet — showing sandbox OTP for prototype testing.'
+        : 'Live SMS OTP provider not configured yet — showing sandbox OTP for prototype testing.';
+    }
+    res.json(resp);
+  } catch (err) {
+    console.error('OTP send error:', err.message);
+    res.status(500).json({ error: err.message || 'Could not send OTP.' });
+  }
+});
+
+app.post('/api/auth/otp/verify', otpVerifyLimiter, requireAuth, async (req, res) => {
+  try {
+    const uid = req.authUser.uid;
+    const channel = req.body.channel === 'phone' ? 'phone' : 'email';
+    const code = String(req.body.code || '').replace(/\D/g, '');
+    if (code.length !== 6) {
+      return res.status(400).json({ error: 'Enter the 6-digit OTP code.' });
+    }
+
+    const ref = db.collection('otpChallenges').doc(`${uid}_${channel}`);
+    const snap = await ref.get();
+    if (!snap.exists) {
+      return res.status(400).json({ error: `Request a ${channel} OTP first.` });
+    }
+    const ch = snap.data();
+    if (ch.verified) {
+      return res.json({ ok: true, otpStatus: getOtpStatus(req.profile, req.authUser) });
+    }
+    if (Date.now() > Number(ch.expiresAt || 0)) {
+      return res.status(400).json({ error: 'OTP expired. Request a new code.' });
+    }
+    if (Number(ch.attempts || 0) >= Number(ch.maxAttempts || 5)) {
+      return res.status(429).json({ error: 'Too many invalid attempts. Request a new OTP.' });
+    }
+
+    const expected = Buffer.from(ch.otpHash, 'hex');
+    const actual = Buffer.from(hashOtp(code, ch.salt), 'hex');
+    const match = expected.length === actual.length && crypto.timingSafeEqual(expected, actual);
+    if (!match) {
+      await ref.update({ attempts: FieldValue.increment(1), updatedAt: nowIso() });
+      return res.status(400).json({ error: 'Invalid OTP code. Please check and try again.' });
+    }
+
+    const ts = nowIso();
+    await ref.update({ verified: true, verifiedAt: ts, updatedAt: ts });
+
+    const profileRef = db.collection('userProfiles').doc(uid);
+    const pSnap = await profileRef.get();
+    const baseProfile = pSnap.exists
+      ? pSnap.data()
+      : {
+          uid,
+          email: (req.authUser.email || '').toLowerCase(),
+          displayName: req.authUser.name || (req.authUser.email || '').split('@')[0],
+          photoURL: req.authUser.picture || '',
+          collegeId: 'parul-university',
+          role: 'student',
+          collegeIdNumber: 'PENDING',
+          verificationStatus: 'pending',
+          savedAddresses: [],
+          wishlist: [],
+          favoriteVendors: [],
+          createdAt: ts,
+        };
+
+    const patch =
+      channel === 'email'
+        ? { emailOtpVerified: true, verifiedEmail: ch.target, emailVerifiedAt: ts, updatedAt: ts }
+        : { phoneOtpVerified: true, verifiedPhone: ch.target, phone: ch.target, phoneVerifiedAt: ts, updatedAt: ts };
+
+    const updatedProfile = { ...baseProfile, ...patch };
+    await profileRef.set(updatedProfile, { merge: true });
+
+    await writeAudit({
+      collegeId: updatedProfile.collegeId || 'platform',
+      actor: { uid, email: req.authUser.email, role: updatedProfile.role || 'user' },
+      action: channel === 'email' ? 'EMAIL_OTP_VERIFIED' : 'PHONE_OTP_VERIFIED',
+      resourceType: 'userProfile',
+      resourceId: uid,
+      details: `${ch.target} verified via ${ch.mode} OTP`,
+    });
+
+    res.json({ ok: true, profile: updatedProfile, otpStatus: getOtpStatus(updatedProfile, req.authUser) });
+  } catch (err) {
+    console.error('OTP verify error:', err.message);
+    res.status(500).json({ error: err.message || 'Could not verify OTP.' });
+  }
+});
+
 app.get('/api/me', requireAuth, async (req, res) => {
   const uid = req.authUser.uid;
   const [riderSnap, vendorsSnap, notifSnap] = await Promise.all([
@@ -639,6 +892,7 @@ app.get('/api/me', requireAuth, async (req, res) => {
       picture: req.authUser.picture,
     },
     profile: req.profile,
+    otpStatus: getOtpStatus(req.profile, req.authUser),
     rider: riderSnap.exists ? riderSnap.data() : null,
     vendors: vendorsSnap.docs.map((d) => d.data()),
     unreadNotifications: notifSnap.size,
@@ -850,7 +1104,7 @@ app.post('/api/orders/quote', requireAuth, async (req, res) => {
   }
 });
 
-app.post('/api/orders', requireAuth, async (req, res) => {
+app.post('/api/orders', requireAuth, requireOtpVerified, async (req, res) => {
   try {
     if (!req.profile) return res.status(400).json({ error: 'Please complete your campus profile first.' });
     if (req.profile.verificationStatus === 'suspended') {
@@ -1177,7 +1431,7 @@ app.post('/api/orders/:id/cancel', requireAuth, async (req, res) => {
 // ==========================================
 // VENDOR (RESTAURANT & SHOP) ROUTES
 // ==========================================
-app.post('/api/vendor/register', requireAuth, async (req, res) => {
+app.post('/api/vendor/register', requireAuth, requireOtpVerified, async (req, res) => {
   await ensureSeeded();
   const uid = req.authUser.uid;
   const collegeId = safeStr(req.body.collegeId || req.profile?.collegeId, 64);
@@ -1505,7 +1759,7 @@ app.post('/api/vendor/menu-from-image', requireAuth, async (req, res) => {
   });
 });
 
-app.post('/api/vendor/products/bulk', requireAuth, async (req, res) => {
+app.post('/api/vendor/products/bulk', requireAuth, requireOtpVerified, async (req, res) => {
   const vendorId = safeStr(req.body.vendorId, 64);
   const vSnap = await db.collection('vendors').doc(vendorId).get();
   if (!vSnap.exists) return res.status(404).json({ error: 'Vendor not found.' });
@@ -1578,7 +1832,7 @@ app.post('/api/vendor/products/bulk', requireAuth, async (req, res) => {
   res.status(201).json({ count: created.length, products: created });
 });
 
-app.post('/api/vendor/products', requireAuth, async (req, res) => {
+app.post('/api/vendor/products', requireAuth, requireOtpVerified, async (req, res) => {
   const vendorId = safeStr(req.body.vendorId, 64);
   const vSnap = await db.collection('vendors').doc(vendorId).get();
   if (!vSnap.exists) return res.status(404).json({ error: 'Vendor not found.' });
@@ -1801,7 +2055,7 @@ app.get('/api/rider/dashboard', requireAuth, async (req, res) => {
   });
 });
 
-app.put('/api/rider/availability', requireAuth, async (req, res) => {
+app.put('/api/rider/availability', requireAuth, requireOtpVerified, async (req, res) => {
   const uid = req.authUser.uid;
   const rSnap = await db.collection('riders').doc(uid).get();
   if (!rSnap.exists) return res.status(404).json({ error: 'Complete delivery partner registration first.' });
@@ -2060,7 +2314,7 @@ app.post('/api/rider/orders/:id/deliver', requireAuth, async (req, res) => {
   res.json({ ok: true, status: 'delivered', earned: riderEarn });
 });
 
-app.post('/api/payouts/request', requireAuth, async (req, res) => {
+app.post('/api/payouts/request', requireAuth, requireOtpVerified, async (req, res) => {
   const uid = req.authUser.uid;
   const amount = Math.round(safeNum(req.body.amount, 10, 500_000, 0));
   const partyType = req.body.partyType === 'vendor' ? 'vendor' : 'rider';
@@ -2110,29 +2364,91 @@ app.post('/api/notifications/read-all', requireAuth, async (req, res) => {
   res.json({ ok: true, count: snap.size });
 });
 
+const VALID_TICKET_CATEGORIES = [
+  'late_delivery',
+  'wrong_item',
+  'food_quality',
+  'rider_behavior',
+  'customer_unavailable',
+  'vendor_delay',
+  'payout_issue',
+  'order_issue',
+  'safety_sos',
+  'refund',
+  'payment',
+  'onboarding',
+  'technical',
+  'other',
+];
+
 app.post('/api/tickets', requireAuth, async (req, res) => {
-  const category = ['order_issue', 'safety_sos', 'refund', 'payment', 'onboarding', 'technical'].includes(req.body.category)
+  const category = VALID_TICKET_CATEGORIES.includes(req.body.category)
     ? req.body.category
-    : 'order_issue';
+    : 'other';
   const id = genId('tkt');
   const ts = nowIso();
+  const collegeId = req.profile?.collegeId || safeStr(req.body.collegeId || 'platform', 64);
+  const subject = safeStr(
+    req.body.subject || (category === 'safety_sos' ? 'Emergency SOS Alert' : 'Support Complaint'),
+    140
+  );
+  const description = safeStr(req.body.description, 1000);
+  if (!description && category !== 'safety_sos') {
+    return res.status(400).json({ error: 'Please describe your complaint.' });
+  }
   const ticket = {
     id,
-    collegeId: req.profile?.collegeId || safeStr(req.body.collegeId || 'platform', 64),
+    collegeId,
     ownerId: req.authUser.uid,
     ownerRole: req.profile?.role || 'user',
     ownerName: req.profile?.displayName || req.authUser.name || req.authUser.email,
     orderId: safeStr(req.body.orderId, 64),
+    orderNumber: safeStr(req.body.orderNumber, 40),
+    againstRole: ['customer', 'delivery_partner', 'vendor', 'platform', ''].includes(String(req.body.againstRole || ''))
+      ? String(req.body.againstRole || '')
+      : '',
     category,
-    priority: category === 'safety_sos' ? 'critical' : safeStr(req.body.priority || 'normal', 20),
-    subject: safeStr(req.body.subject || (category === 'safety_sos' ? 'Emergency SOS Alert' : 'Support Request'), 140),
-    description: safeStr(req.body.description, 1000),
+    priority: category === 'safety_sos'
+      ? 'critical'
+      : ['normal', 'high', 'critical'].includes(req.body.priority)
+      ? req.body.priority
+      : 'normal',
+    subject,
+    description,
     status: 'open',
     resolution: '',
     createdAt: ts,
     updatedAt: ts,
   };
   await db.collection('supportTickets').doc(id).set(ticket);
+
+  // Notify verified college admins (and super admins) about new complaints / SOS alerts
+  try {
+    const adminSnap = await db.collection('userProfiles').where('role', 'in', ['college_admin', 'super_admin']).get();
+    const recipients = adminSnap.docs
+      .map((d) => d.data())
+      .filter((u) => u.role === 'super_admin' || u.collegeId === collegeId)
+      .slice(0, 5);
+    await Promise.all(
+      recipients.map((admin) =>
+        notifyUser({
+          collegeId,
+          recipientId: admin.uid,
+          role: admin.role,
+          orderId: ticket.orderId || undefined,
+          title:
+            category === 'safety_sos'
+              ? `URGENT SOS · ${ticket.ownerName}`
+              : `New Complaint (${ticket.ownerRole.replace(/_/g, ' ')})`,
+          body: `${ticket.subject}${ticket.orderNumber ? ` · Order #${ticket.orderNumber}` : ''}`,
+          type: category === 'safety_sos' ? 'sos' : 'complaint',
+        })
+      )
+    );
+  } catch (err) {
+    console.warn('Admin complaint notification failed:', err.message);
+  }
+
   res.status(201).json({ ticket });
 });
 
@@ -2145,8 +2461,12 @@ app.get('/api/tickets', requireAuth, async (req, res) => {
   } else {
     snap = await db.collection('supportTickets').where('ownerId', '==', req.authUser.uid).get();
   }
+  const roleFilter = safeStr(req.query.role, 30);
+  const catFilter = safeStr(req.query.category, 40);
   const tickets = snap.docs
     .map((d) => d.data())
+    .filter((t) => (!roleFilter || roleFilter === 'all' ? true : roleFilter === 'customer' ? ['student', 'faculty', 'user'].includes(t.ownerRole) : t.ownerRole === roleFilter))
+    .filter((t) => (!catFilter || catFilter === 'all' ? true : t.category === catFilter))
     .sort((a, b) => (b.createdAt || '').localeCompare(a.createdAt || ''))
     .slice(0, 80);
   res.json({ tickets });
@@ -2523,8 +2843,32 @@ app.put('/api/admin/tickets/:id', requireAuth, async (req, res) => {
     return res.status(403).json({ error: 'Cross-college ticket access denied.' });
   }
   const status = ['open', 'in_progress', 'resolved'].includes(req.body.status) ? req.body.status : t.status;
-  await tRef.update({ status, resolution: safeStr(req.body.resolution, 500), updatedAt: nowIso() });
-  res.json({ ok: true });
+  const resolution = safeStr(req.body.resolution !== undefined ? req.body.resolution : t.resolution, 500);
+  const ts = nowIso();
+  await tRef.update({ status, resolution, updatedAt: ts });
+
+  if (t.ownerId) {
+    await notifyUser({
+      collegeId: t.collegeId,
+      recipientId: t.ownerId,
+      role: t.ownerRole || 'user',
+      orderId: t.orderId || undefined,
+      title: `Complaint ${status.replace('_', ' ').toUpperCase()}`,
+      body: resolution || `Your complaint "${t.subject}" was updated to ${status.replace('_', ' ')}.`,
+      type: 'complaint_update',
+    }).catch(() => {});
+  }
+
+  await writeAudit({
+    collegeId: t.collegeId,
+    actor: { uid: req.authUser.uid, email: req.authUser.email, role: req.profile?.role || 'admin' },
+    action: 'TICKET_UPDATED',
+    resourceType: 'supportTicket',
+    resourceId: t.id,
+    details: `Status → ${status}${resolution ? ` | Reply: ${resolution.slice(0, 80)}` : ''}`,
+  });
+
+  res.json({ ok: true, status, resolution });
 });
 
 // ==========================================
@@ -2533,21 +2877,24 @@ app.put('/api/admin/tickets/:id', requireAuth, async (req, res) => {
 app.get('/api/openapi.json', (_req, res) => {
   res.json({
     openapi: '3.1.0',
-    info: { title: 'CampusKart Multi-College API', version: '1.0.0', description: 'Centralized multi-tenant REST & real-time API for Customer, Delivery Partner, Vendor, and Admin applications.' },
+    info: { title: 'CampusKart Multi-College API', version: '1.1.0', description: 'Centralized multi-tenant REST & real-time API for Customer, Delivery Partner, Vendor, and Admin applications.' },
     paths: {
       '/api/health': { get: { summary: 'Health check & integration status' } },
       '/api/colleges': { get: { summary: 'Search & list registered colleges' } },
       '/api/colleges/{id}/bootstrap': { get: { summary: 'Fetch isolated college config, locations, vendors, products & coupons' } },
+      '/api/auth/otp/send': { post: { summary: 'Send 6-digit Email or Phone OTP (live provider or honest sandbox)' } },
+      '/api/auth/otp/verify': { post: { summary: 'Verify 6-digit Email or Phone OTP using salted SHA-256 hash' } },
       '/api/auth/onboard': { post: { summary: 'Submit College/Faculty/Rider ID for verification (Firebase Auth required)' } },
       '/api/orders/quote': { post: { summary: 'Server-side pricing, coupon & student/faculty discount quote' } },
-      '/api/orders': { post: { summary: 'Create idempotent order with payment sandbox & OTP generation' }, get: { summary: 'Role/tenant-scoped order list' } },
+      '/api/orders': { post: { summary: 'Create idempotent order (OTP verified required)' }, get: { summary: 'Role/tenant-scoped order list' } },
       '/api/orders/{id}/cancel': { post: { summary: 'Cancel order & create sandbox refund ledger entry' } },
-      '/api/vendor/register': { post: { summary: 'Register campus vendor (pending admin approval)' } },
+      '/api/vendor/register': { post: { summary: 'Register campus vendor (OTP verified required)' } },
       '/api/vendor/dashboard': { get: { summary: 'Vendor sales, peak hours, best sellers & orders' } },
       '/api/vendor/orders/{id}/action': { post: { summary: 'accept | reject | preparing | ready_for_pickup | request_rider' } },
-      '/api/vendor/products': { post: { summary: 'Create menu item / SKU' } },
+      '/api/vendor/products': { post: { summary: 'Create menu item / SKU (OTP verified required)' } },
+      '/api/vendor/products/bulk': { post: { summary: 'Bulk publish scanned menu items (OTP verified required)' } },
       '/api/rider/dashboard': { get: { summary: 'Rider earnings, dispatch offers & active deliveries' } },
-      '/api/rider/availability': { put: { summary: 'Go Online / Offline / Pause duty' } },
+      '/api/rider/availability': { put: { summary: 'Go Online / Offline / Pause duty (OTP verified required)' } },
       '/api/dispatch/{reqId}/accept': { post: { summary: 'Atomic transactional delivery job acceptance' } },
       '/api/rider/orders/{id}/pickup': { post: { summary: 'Confirm vendor pickup using 4-digit Pickup OTP' } },
       '/api/rider/orders/{id}/deliver': { post: { summary: 'Complete delivery using 4-digit Delivery OTP & credit ledger' } },
@@ -2556,7 +2903,8 @@ app.get('/api/openapi.json', (_req, res) => {
       '/api/admin/users/{uid}/verify': { post: { summary: 'Approve, reject or suspend student/faculty/rider' } },
       '/api/admin/vendors/{id}/verify': { post: { summary: 'Approve, reject or suspend vendor' } },
       '/api/admin/payouts/{id}/process': { post: { summary: 'Admin-controlled payout reconciliation' } },
-      '/api/tickets': { post: { summary: 'Create support or critical SOS safety ticket' }, get: { summary: 'List scoped tickets' } },
+      '/api/admin/tickets/{id}': { put: { summary: 'Update complaint/SOS status and notify owner' } },
+      '/api/tickets': { post: { summary: 'Submit customer, delivery partner, vendor complaint or SOS ticket' }, get: { summary: 'List scoped complaints with optional role/category filters' } },
     },
   });
 });

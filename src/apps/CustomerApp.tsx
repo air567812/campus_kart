@@ -21,6 +21,7 @@ import {
   GraduationCap,
   Briefcase,
   Trash2,
+  MessageSquareWarning,
 } from 'lucide-react';
 import { collection, limit, onSnapshot, query, where } from 'firebase/firestore';
 import { db } from '../lib/firebase';
@@ -29,6 +30,8 @@ import { formatINR, formatTimeAgo, ORDER_LIFECYCLE, safeUnitPrice } from '../lib
 import { useCampusKart } from '../lib/store';
 import { BrandMark, Button, Card, EcosystemNavBar, EmptyState, Modal, StatusBadge, ThemeToggle } from '../components/ui';
 import { CampusLocationPicker } from '../components/CampusLocationPicker';
+import { ContactOtpGate } from '../components/ContactOtpGate';
+import { ComplaintsPanel } from '../components/ComplaintsPanel';
 import type { Order, Product, ProductAddOn, ProductVariant } from '../lib/types';
 
 export function CustomerApp() {
@@ -58,7 +61,7 @@ export function CustomerApp() {
     toast,
   } = useCampusKart();
 
-  const [tab, setTab] = useState<'explore' | 'orders' | 'saved'>('explore');
+  const [tab, setTab] = useState<'explore' | 'orders' | 'saved' | 'complaints'>('explore');
   const [search, setSearch] = useState('');
   const [category, setCategory] = useState('All');
   const [selectedVendorId, setSelectedVendorId] = useState<string | null>(null);
@@ -353,6 +356,11 @@ export function CustomerApp() {
         </div>
       </header>
 
+      <ContactOtpGate
+        appName="Customer App"
+        role="student"
+        subtitle="Sign in and verify both your Email ID and Phone Number via OTP to browse campus menus, place orders, and raise complaints."
+      >
       <main className="max-w-7xl mx-auto px-4 sm:px-6 pt-5 space-y-6">
         {/* Verification Status Banner */}
         {authUser && profile?.verificationStatus === 'pending' && (
@@ -392,6 +400,7 @@ export function CustomerApp() {
               { id: 'explore' as const, label: 'Explore Campus', icon: Home },
               { id: 'orders' as const, label: `My Orders (${orders.length})`, icon: Receipt },
               { id: 'saved' as const, label: 'Wishlist & Favs', icon: Heart },
+              { id: 'complaints' as const, label: 'Complaints', icon: MessageSquareWarning },
             ].map((t) => {
               const Icon = t.icon;
               return (
@@ -807,14 +816,22 @@ export function CustomerApp() {
             )}
           </div>
         )}
+        {/* COMPLAINTS TAB */}
+        {tab === 'complaints' && (
+          <div className="animate-fade-up">
+            <ComplaintsPanel roleLabel="customer" orders={orders} />
+          </div>
+        )}
       </main>
+      </ContactOtpGate>
 
       {/* Mobile Bottom Nav */}
-      <nav className="lg:hidden fixed bottom-0 left-0 right-0 z-40 border-t border-slate-200 dark:border-slate-800 bg-white/95 dark:bg-slate-950/95 backdrop-blur-md grid grid-cols-4 h-16">
+      <nav className="lg:hidden fixed bottom-0 left-0 right-0 z-40 border-t border-slate-200 dark:border-slate-800 bg-white/95 dark:bg-slate-950/95 backdrop-blur-md grid grid-cols-5 h-16">
         {[
           { id: 'explore', label: 'Home', icon: Home, onClick: () => setTab('explore') },
           { id: 'orders', label: 'Orders', icon: Receipt, onClick: () => setTab('orders') },
           { id: 'saved', label: 'Saved', icon: Heart, onClick: () => setTab('saved') },
+          { id: 'complaints', label: 'Help', icon: MessageSquareWarning, onClick: () => setTab('complaints') },
           { id: 'cart', label: `Cart (${cartCount})`, icon: ShoppingCart, onClick: () => setCartOpen(true) },
         ].map((item) => {
           const Icon = item.icon;

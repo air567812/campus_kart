@@ -19,6 +19,8 @@ import { apiRequest } from '../lib/api';
 import { formatINR, formatTimeAgo } from '../lib/format';
 import { useCampusKart } from '../lib/store';
 import { BrandMark, Button, Card, EcosystemNavBar, EmptyState, Modal, StatTile, StatusBadge, ThemeToggle } from '../components/ui';
+import { ContactOtpGate } from '../components/ContactOtpGate';
+import { ComplaintsPanel } from '../components/ComplaintsPanel';
 import type { DispatchRequest, Order, PayoutRecord, RiderProfile } from '../lib/types';
 
 export function RiderApp() {
@@ -173,6 +175,11 @@ export function RiderApp() {
         </div>
       </header>
 
+      <ContactOtpGate
+        appName="Delivery Partner App"
+        role="delivery_partner"
+        subtitle="Sign in and verify both your Email ID and Phone Number via OTP to accept deliveries, track earnings, and raise complaints."
+      >
       <main className="max-w-6xl mx-auto px-4 sm:px-6 pt-6 space-y-6">
         {!authUser ? (
           <Card className="p-8 sm:p-10 bg-gradient-to-br from-emerald-900 to-teal-950 text-white border-0 overflow-hidden relative">
@@ -274,7 +281,7 @@ export function RiderApp() {
               {[
                 { id: 'jobs' as const, label: `Dispatch & Active (${requests.length + activeOrders.length})` },
                 { id: 'wallet' as const, label: 'Earnings & Wallet' },
-                { id: 'safety' as const, label: 'Safety & SOS' },
+                { id: 'safety' as const, label: 'Complaints & SOS' },
               ].map((t) => (
                 <button
                   key={t.id}
@@ -466,11 +473,15 @@ export function RiderApp() {
                     <div><strong>Privacy Protection:</strong> Customer phone numbers are masked in-app. Both pickup and delivery require independent 4-digit OTP confirmation.</div>
                   </div>
                 </Card>
+                <div className="md:col-span-2">
+                  <ComplaintsPanel roleLabel="delivery_partner" orders={[...activeOrders, ...completedOrders]} />
+                </div>
               </div>
             )}
           </>
         )}
       </main>
+      </ContactOtpGate>
 
       <Modal open={payoutModal} onClose={() => setPayoutModal(false)} title="Request Partner Payout">
         <form onSubmit={handleRequestPayout} className="space-y-4">

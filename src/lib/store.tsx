@@ -20,6 +20,7 @@ import type {
   College,
   Coupon,
   DeliveryAddress,
+  OtpStatus,
   Product,
   ProductAddOn,
   ProductVariant,
@@ -47,6 +48,8 @@ interface CampusKartContextValue {
   authUser: User | null;
   authLoading: boolean;
   profile: UserProfile | null;
+  otpStatus: OtpStatus | null;
+  setOtpStatus: (status: OtpStatus | null) => void;
   rider: RiderProfile | null;
   myVendors: Vendor[];
   refreshMe: () => Promise<void>;
@@ -103,6 +106,7 @@ export function CampusKartProvider({ children }: { children: React.ReactNode }) 
   const [authUser, setAuthUser] = useState<User | null>(null);
   const [authLoading, setAuthLoading] = useState(true);
   const [profile, setProfile] = useState<UserProfile | null>(null);
+  const [otpStatus, setOtpStatus] = useState<OtpStatus | null>(null);
   const [rider, setRider] = useState<RiderProfile | null>(null);
   const [myVendors, setMyVendors] = useState<Vendor[]>([]);
   const [authModalOpen, setAuthModalOpen] = useState(false);
@@ -230,6 +234,7 @@ export function CampusKartProvider({ children }: { children: React.ReactNode }) 
   const refreshMe = useCallback(async () => {
     if (!auth.currentUser) {
       setProfile(null);
+      setOtpStatus(null);
       setRider(null);
       setMyVendors([]);
       return;
@@ -237,10 +242,12 @@ export function CampusKartProvider({ children }: { children: React.ReactNode }) 
     try {
       const data = await apiRequest<{
         profile: UserProfile | null;
+        otpStatus: OtpStatus | null;
         rider: RiderProfile | null;
         vendors: Vendor[];
       }>('/api/me');
       setProfile(data.profile);
+      setOtpStatus(data.otpStatus || null);
       setRider(data.rider);
       setMyVendors(data.vendors || []);
       if (data.profile?.savedAddresses?.length && !selectedAddress) {
@@ -261,6 +268,7 @@ export function CampusKartProvider({ children }: { children: React.ReactNode }) 
 
       if (!user) {
         setProfile(null);
+        setOtpStatus(null);
         setRider(null);
         setMyVendors([]);
         setNotifications([]);
@@ -490,6 +498,8 @@ export function CampusKartProvider({ children }: { children: React.ReactNode }) 
     authUser,
     authLoading,
     profile,
+    otpStatus,
+    setOtpStatus,
     rider,
     myVendors,
     refreshMe,

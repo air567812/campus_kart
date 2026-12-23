@@ -94,8 +94,22 @@ export interface UserProfile {
   favoriteVendors: string[];
   emergencyContact?: string;
   deliveryMode?: string;
+  emailOtpVerified?: boolean;
+  phoneOtpVerified?: boolean;
+  verifiedEmail?: string;
+  verifiedPhone?: string;
   createdAt?: string;
   updatedAt?: string;
+}
+
+export interface OtpStatus {
+  emailOtpVerified: boolean;
+  phoneOtpVerified: boolean;
+  verifiedEmail: string;
+  verifiedPhone: string;
+  fullyVerified: boolean;
+  emailProviderConfigured: boolean;
+  smsProviderConfigured: boolean;
 }
 
 export interface Vendor {
@@ -335,7 +349,23 @@ export interface SupportTicket {
   ownerRole: string;
   ownerName: string;
   orderId?: string;
-  category: 'order_issue' | 'safety_sos' | 'refund' | 'payment' | 'onboarding' | 'technical';
+  orderNumber?: string;
+  againstRole?: string;
+  category:
+    | 'late_delivery'
+    | 'wrong_item'
+    | 'food_quality'
+    | 'rider_behavior'
+    | 'customer_unavailable'
+    | 'vendor_delay'
+    | 'payout_issue'
+    | 'order_issue'
+    | 'safety_sos'
+    | 'refund'
+    | 'payment'
+    | 'onboarding'
+    | 'technical'
+    | 'other';
   priority: 'normal' | 'high' | 'critical';
   subject: string;
   description: string;

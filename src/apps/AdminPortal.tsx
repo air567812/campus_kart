@@ -21,12 +21,15 @@ import { signOutUser } from '../lib/firebase';
 import { formatINR, formatTimeAgo } from '../lib/format';
 import { useCampusKart } from '../lib/store';
 import { BrandMark, Button, Card, EcosystemNavBar, EmptyState, Modal, StatTile, StatusBadge, ThemeToggle } from '../components/ui';
+import { ContactOtpGate } from '../components/ContactOtpGate';
 import type { AuditLog, CampusLocation, College, Coupon, Order, PayoutRecord, RiderProfile, SupportTicket, UserProfile, Vendor } from '../lib/types';
 
 export function AdminPortal() {
   const { authUser, profile, openAuthModal, toast, refreshCatalog } = useCampusKart();
   const [tab, setTab] = useState<'overview' | 'colleges' | 'verifications' | 'campus' | 'finance' | 'audit'>('overview');
   const [filterCollegeId, setFilterCollegeId] = useState('');
+  const [ticketRoleFilter, setTicketRoleFilter] = useState<'all' | 'customer' | 'delivery_partner' | 'vendor'>('all');
+  const [ticketReplies, setTicketReplies] = useState<Record<string, string>>({});
   const [data, setData] = useState<{
     scope: 'super_admin' | 'college_admin';
     metrics: any;
@@ -199,13 +202,17 @@ export function AdminPortal() {
     }
   };
 
-  const resolveTicket = async (id: string) => {
+  const resolveTicket = async (id: string, status: 'in_progress' | 'resolved' = 'resolved', note?: string) => {
     try {
       await apiRequest(`/api/admin/tickets/${id}`, {
         method: 'PUT',
-        body: JSON.stringify({ status: 'resolved', resolution: 'Resolved by administrator' }),
+        body: JSON.stringify({
+          status,
+          resolution: note !== undefined && note.trim() ? note.trim() : status === 'resolved' ? 'Resolved by administrator' : 'Reviewing your complaint',
+        }),
       });
-      toast('Ticket resolved', 'success');
+      toast(`Complaint marked ${status.replace('_', ' ')}`, 'success', 'User notified in-app.');
+      setTicketReplies((prev) => ({ ...prev, [id]: '' }));
       await loadOverview();
     } catch (err: any) {
       toast('Failed', 'error', err?.message);
@@ -244,6 +251,11 @@ export function AdminPortal() {
         </div>
       </header>
 
+      <ContactOtpGate
+        appName="Admin Console"
+        role="student"
+        subtitle="Sign in and verify both your Email ID and Phone Number via OTP to access the CampusKart Admin Console."
+      >
       <main className="max-w-7xl mx-auto px-3 sm:px-6 pt-5 space-y-5">
         {!authUser ? (
           <EmptyState
@@ -549,23 +561,93 @@ export function AdminPortal() {
             {tab === 'audit' && (
               <div className="grid lg:grid-cols-2 gap-6">
                 <Card className="p-5 space-y-3">
-                  <div className="font-extrabold flex items-center gap-2"><AlertTriangle className="h-4 w-4 text-rose-500" /> Support &amp; SOS Tickets</div>
-                  {data.tickets.length === 0 ? (
-                    <p className="text-xs text-slate-500">No open support or safety tickets.</p>
-                  ) : (
-                    data.tickets.map((t) => (
-                      <div key={t.id} className="rounded-xl border border-slate-200 dark:border-slate-800 p-3 text-xs space-y-1.5">
-                        <div className="flex items-center justify-between">
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <div className="font-extrabold flex items-center gap-2">
+                      <AlertTriangle className="h-4 w-4 text-rose-500" /> Complaints &amp; SOS Tickets
+                    </div>
+                    <div className="flex flex-wrap gap-1">
+                      {[
+                        { id: 'all' as const, label: 'All' },
+                        { id: 'customer' as const, label: 'Customers' },
+                        { id: 'delivery_partner' as const, label: 'Riders' },
+                        { id: 'vendor' as const, label: 'Vendors' },
+                      ].map((f) => (
+                        <button
+                          key={f.id}
+                          type="button"
+                          onClick={() => setTicketRoleFilter(f.id)}
+                          className={`rounded-full px-2.5 py-1 text-[11px] font-bold transition cursor-pointer ${
+                            ticketRoleFilter === f.id
+                              ? 'bg-slate-900 text-white dark:bg-white dark:text-slate-900'
+                              : 'bg-slate-100 text-slate-600 dark:bg-slate-800 dark:text-slate-300'
+                          }`}
+                        >
+                          {f.label}
+                        </button>
+                      ))}
+                    </div>
+                  </div>
+                  {(() => {
+                    const filteredTickets = data.tickets.filter((t) => {
+                      if (ticketRoleFilter === 'all') return true;
+                      if (ticketRoleFilter === 'customer') return ['student', 'faculty', 'user'].includes(t.ownerRole);
+                      return t.ownerRole === ticketRoleFilter;
+                    });
+                    if (filteredTickets.length === 0) {
+                      return <p className="text-xs text-slate-500">No complaints matching this filter.</p>;
+                    }
+                    return filteredTickets.map((t) => (
+                      <div key={t.id} className="rounded-xl border border-slate-200 dark:border-slate-800 p-3 text-xs space-y-2">
+                        <div className="flex flex-wrap items-center justify-between gap-2">
                           <span className="font-bold">{t.subject}</span>
-                          <div className="flex gap-1"><StatusBadge status={t.priority} /><StatusBadge status={t.status} /></div>
+                          <div className="flex flex-wrap gap-1">
+                            <StatusBadge status={t.priority} />
+                            <StatusBadge status={t.status} />
+                          </div>
                         </div>
-                        <p className="text-slate-500">{t.description}</p>
+                        <div className="flex flex-wrap items-center gap-1.5 text-[11px] text-slate-500">
+                          <span className="font-semibold text-slate-700 dark:text-slate-300">{t.ownerName}</span>
+                          <span>· {t.ownerRole.replace(/_/g, ' ')}</span>
+                          <span>· {t.category.replace(/_/g, ' ')}</span>
+                          {t.orderNumber && <span className="font-mono font-bold text-orange-600">#{t.orderNumber}</span>}
+                          <span>· {formatTimeAgo(t.createdAt)}</span>
+                        </div>
+                        <p className="text-slate-600 dark:text-slate-300 whitespace-pre-wrap">{t.description}</p>
+                        {t.resolution && (
+                          <div className="rounded-lg bg-emerald-50 dark:bg-emerald-950/30 border border-emerald-200 dark:border-emerald-800/60 px-2.5 py-1.5 text-[11px] text-emerald-800 dark:text-emerald-200">
+                            <strong>Admin reply:</strong> {t.resolution}
+                          </div>
+                        )}
                         {t.status !== 'resolved' && (
-                          <Button size="sm" variant="outline" onClick={() => resolveTicket(t.id)}>Mark Resolved</Button>
+                          <div className="space-y-2 pt-1">
+                            <input
+                              type="text"
+                              placeholder="Write resolution note or reply to notify user..."
+                              value={ticketReplies[t.id] || ''}
+                              onChange={(e) => setTicketReplies((prev) => ({ ...prev, [t.id]: e.target.value }))}
+                              className="w-full rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 px-2.5 py-1.5 text-xs"
+                            />
+                            <div className="flex flex-wrap gap-2">
+                              <Button
+                                size="sm"
+                                variant="secondary"
+                                onClick={() => resolveTicket(t.id, 'in_progress', ticketReplies[t.id])}
+                              >
+                                Mark In Progress
+                              </Button>
+                              <Button
+                                size="sm"
+                                variant="emerald"
+                                onClick={() => resolveTicket(t.id, 'resolved', ticketReplies[t.id])}
+                              >
+                                Resolve &amp; Notify
+                              </Button>
+                            </div>
+                          </div>
                         )}
                       </div>
-                    ))
-                  )}
+                    ));
+                  })()}
                 </Card>
 
                 <Card className="p-5 space-y-2.5 max-h-[540px] overflow-y-auto">
@@ -589,6 +671,7 @@ export function AdminPortal() {
           </>
         )}
       </main>
+      </ContactOtpGate>
 
       {/* Register College Modal */}
       <Modal open={newCollegeModal} onClose={() => setNewCollegeModal(false)} title="Register New College Tenant">

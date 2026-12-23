@@ -23,6 +23,7 @@ import { formatINR, formatTimeAgo } from '../lib/format';
 import { useCampusKart } from '../lib/store';
 import { BrandMark, Button, Card, EcosystemNavBar, EmptyState, Modal, StatTile, StatusBadge, ThemeToggle } from '../components/ui';
 import { MenuImageScanner } from '../components/MenuImageScanner';
+import { ContactOtpGate } from '../components/ContactOtpGate';
 import type { Order, PayoutRecord, Product, Vendor } from '../lib/types';
 
 export function VendorApp() {
@@ -346,6 +347,11 @@ export function VendorApp() {
         </div>
       </header>
 
+      <ContactOtpGate
+        appName="Vendor Studio"
+        role="vendor"
+        subtitle="Sign in with your own email ID and verify both Email & Phone OTP to manage your shops, scan menus, and process orders."
+      >
       <main className="max-w-7xl mx-auto px-3 sm:px-6 pt-5 space-y-5">
         {!authUser ? (
           <Card className="p-6 sm:p-10 bg-gradient-to-br from-indigo-900 to-violet-950 text-white border-0">
@@ -589,6 +595,7 @@ export function VendorApp() {
           </>
         )}
       </main>
+      </ContactOtpGate>
 
       {/* Add New Shop Modal */}
       <Modal
