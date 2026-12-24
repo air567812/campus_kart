@@ -8,7 +8,7 @@ import type { DeliveryAddress } from '../lib/types';
 export function CampusLocationPicker({ open, onClose }: { open: boolean; onClose: () => void }) {
   const { activeCollege, locations, selectedAddress, setSelectedAddress, profile, refreshMe, authUser, toast } =
     useCampusKart();
-  const [locType, setLocType] = useState<'hostel' | 'academic_building' | 'pickup_point'>('hostel');
+  const [locType, setLocType] = useState<'hostel' | 'academic_building' | 'admission_cell'>('hostel');
   const [locId, setLocId] = useState('');
   const [block, setBlock] = useState('');
   const [floor, setFloor] = useState('');
@@ -17,10 +17,16 @@ export function CampusLocationPicker({ open, onClose }: { open: boolean; onClose
   const [instructions, setInstructions] = useState('');
   const [saving, setSaving] = useState(false);
 
-  const filtered = locations.filter((l) =>
-    locType === 'academic_building' ? l.type === 'academic_building' || l.type === 'department' : l.type === locType
+  // Delivery points = hostels, academic buildings, admission cell (exclude food courts, gates, and messes M1/M2)
+  const deliveryLocations = locations.filter(
+    (l) => !l.isFoodCourt && !l.isGate && !l.isMess && !['gate', 'mess'].includes(l.type)
   );
-  const chosenLoc = filtered.find((l) => l.id === locId) || filtered[0] || locations[0];
+  const filtered = deliveryLocations.filter((l) => {
+    if (locType === 'academic_building') return l.type === 'academic_building' || l.type === 'department';
+    if (locType === 'admission_cell') return l.type === 'admission_cell' || l.code === 'C2';
+    return l.type === 'hostel';
+  });
+  const chosenLoc = filtered.find((l) => l.id === locId) || filtered[0] || deliveryLocations[0] || locations[0];
 
   const handleDeleteAddress = async (addr: DeliveryAddress) => {
     if (!window.confirm(`Delete saved location "${addr.label} · ${addr.buildingName}"?`)) return;
@@ -37,14 +43,14 @@ export function CampusLocationPicker({ open, onClose }: { open: boolean; onClose
   const handleSave = async () => {
     if (!chosenLoc) return;
     const addr: DeliveryAddress = {
-      id: `addr-${Date.now()}`,
-      label: label.trim() || (locType === 'hostel' ? 'Hostel' : 'Academic'),
+      id: chosenLoc.id || `addr-${Date.now()}`,
+      label: label.trim() || (locType === 'hostel' ? 'Hostel' : locType === 'admission_cell' ? 'Admission Cell' : 'Academic'),
       locationType: locType,
       buildingName: chosenLoc.name,
       block: block || chosenLoc.blocks?.[0] || '',
       floor: floor || chosenLoc.floors?.[0] || '',
       roomOrDept: roomOrDept.trim() || (locType === 'hostel' ? 'Room 101' : 'Reception'),
-      dropPoint: locType === 'pickup_point' ? chosenLoc.name : '',
+      dropPoint: chosenLoc.nearestFoodCourt ? `Nearest pickup: ${chosenLoc.nearestFoodCourt}` : '',
       zone: chosenLoc.zone,
       instructions: instructions.trim(),
     };
@@ -72,7 +78,7 @@ export function CampusLocationPicker({ open, onClose }: { open: boolean; onClose
       open={open}
       onClose={onClose}
       title="Select Campus Delivery Point"
-      subtitle={`${activeCollege?.name || 'Campus'} — Choose hostel, academic building, or pickup gate`}
+      subtitle={`${activeCollege?.name || 'Campus'} — Hostels, academic blocks & admission cell`}
     >
       <div className="space-y-4">
         {profile?.savedAddresses && profile.savedAddresses.length > 0 && (
@@ -131,9 +137,9 @@ export function CampusLocationPicker({ open, onClose }: { open: boolean; onClose
           </div>
           <div className="grid grid-cols-3 gap-2">
             {[
-              { id: 'hostel' as const, label: 'Hostel', icon: Home },
+              { id: 'hostel' as const, label: 'Hostels', icon: Home },
               { id: 'academic_building' as const, label: 'Academic', icon: Building2 },
-              { id: 'pickup_point' as const, label: 'Drop Gate', icon: MapPin },
+              { id: 'admission_cell' as const, label: 'Admission C2', icon: MapPin },
             ].map((t) => {
               const Icon = t.icon;
               const active = locType === t.id;
@@ -165,12 +171,34 @@ export function CampusLocationPicker({ open, onClose }: { open: boolean; onClose
               onChange={(e) => setLocId(e.target.value)}
               className="w-full rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 px-3 py-2.5 text-sm"
             >
-              {(filtered.length ? filtered : locations).map((l) => (
+              {(filtered.length ? filtered : deliveryLocations).map((l) => (
                 <option key={l.id} value={l.id}>
                   {l.name} ({l.zone})
                 </option>
               ))}
             </select>
+            {chosenLoc && (
+              <div className="mt-2 flex flex-wrap items-center gap-1.5 text-[11px]">
+                <span className="rounded-full bg-slate-100 dark:bg-slate-800 px-2 py-0.5 font-semibold text-slate-700 dark:text-slate-200">
+                  {chosenLoc.zone}
+                </span>
+                {chosenLoc.nearestFoodCourt && (
+                  <span className="rounded-full bg-emerald-50 dark:bg-emerald-950/40 px-2 py-0.5 font-semibold text-emerald-700 dark:text-emerald-300">
+                    Nearest: {chosenLoc.nearestFoodCourt} ({chosenLoc.nearestDistanceM}m{chosenLoc.isEstimated ? ' est.' : ' GPS'})
+                  </span>
+                )}
+                {chosenLoc.secondFoodCourt && (
+                  <span className="rounded-full bg-sky-50 dark:bg-sky-950/40 px-2 py-0.5 font-semibold text-sky-700 dark:text-sky-300">
+                    2nd: {chosenLoc.secondFoodCourt} ({chosenLoc.secondDistanceM}m{chosenLoc.secondCrossesRoad ? ' · road crossing' : ''})
+                  </span>
+                )}
+                {chosenLoc.crossesRoad && (
+                  <span className="rounded-full bg-amber-100 dark:bg-amber-950/50 px-2 py-0.5 font-bold text-amber-800 dark:text-amber-300">
+                    Across Main Road
+                  </span>
+                )}
+              </div>
+            )}
           </div>
 
           <div className="grid grid-cols-3 gap-2">

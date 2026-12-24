@@ -17,6 +17,21 @@ import {
   SEED_COUPONS,
   SEED_PLATFORM_CONFIG,
 } from './server-seed.js';
+import {
+  PARUL_CAMPUS_META,
+  PARUL_LOCATIONS,
+  PARUL_ZONES,
+  PARUL_ZONE_NEIGHBORS,
+  requiresRoadCrossing,
+} from './parul-campus-data.js';
+import {
+  DEFAULT_MONEY_SPLIT_CONFIG,
+  normalizeMoneySplitConfig,
+  calculateDeliveryFee,
+  calculateMoneySplit,
+  getIstDateKey,
+  walkingMeters,
+} from './money-split.js';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -220,11 +235,76 @@ async function ensureSeeded() {
       }
     }
     if (fixCount > 0) await fixBatch.commit();
+
+    // Idempotent Parul University campus data backfill (preserves any existing admin GPS pins!)
+    const puRef = db.collection('colleges').doc('parul-university');
+    const puSnap = await puRef.get();
+    if (puSnap.exists) {
+      await puRef.set({
+        address: PARUL_CAMPUS_META.address,
+        pincode: '391760',
+        lat: PARUL_CAMPUS_META.lat,
+        lng: PARUL_CAMPUS_META.lng,
+        googleMapsUrl: PARUL_CAMPUS_META.googleMapsUrl,
+        deliveryZones: PARUL_ZONES,
+        deliveryFeeSlabs: puSnap.data().deliveryFeeSlabs || DEFAULT_MONEY_SPLIT_CONFIG.deliveryFeeSlabs,
+      }, { merge: true });
+    }
+    const existingLocSnap = await db.collection('campusLocations').where('collegeId', '==', 'parul-university').get();
+    const existingLocIds = new Set(existingLocSnap.docs.map((d) => d.id));
+    const missingLocs = PARUL_LOCATIONS.filter((l) => !existingLocIds.has(l.id));
+    for (let i = 0; i < missingLocs.length; i += 400) {
+      const b = db.batch();
+      for (const l of missingLocs.slice(i, i + 400)) {
+        b.set(db.collection('campusLocations').doc(l.id), l);
+      }
+      await b.commit();
+    }
+    if (missingLocs.length > 0) {
+      console.log(`Backfilled ${missingLocs.length} Parul University campus locations (gates, F1-F8, M1-M2, C2, A1-A26, H1-H34).`);
+    }
+    // Tag seeded Parul vendors with Food Court F1-F8 & new zones if missing
+    const vendorFcMap = {
+      'v-pu-spice': { foodCourt: 'F1', zone: 'Zone 1: Central' },
+      'v-pu-momo': { foodCourt: 'F2', zone: 'Zone 1: Central' },
+      'v-pu-brew': { foodCourt: 'F3', zone: 'Zone 1: Central' },
+      'v-pu-mart': { foodCourt: 'F8', zone: 'Zone 4: South-East End' },
+      'v-pu-stat': { foodCourt: 'F7', zone: 'Zone 3: Middle' },
+    };
+    const vBatch = db.batch();
+    let vUpdates = 0;
+    for (const [vid, meta] of Object.entries(vendorFcMap)) {
+      const vs = await db.collection('vendors').doc(vid).get();
+      if (vs.exists && !vs.data().foodCourt) {
+        vBatch.update(vs.ref, meta);
+        vUpdates += 1;
+      }
+    }
+    if (vUpdates > 0) await vBatch.commit();
+
+    // Ensure global moneySplitConfig exists
+    const cfgRef = db.collection('platformConfig').doc('global');
+    const cfgSnap = await cfgRef.get();
+    if (!cfgSnap.exists || !cfgSnap.data().moneySplitConfig) {
+      await cfgRef.set({ moneySplitConfig: DEFAULT_MONEY_SPLIT_CONFIG }, { merge: true });
+    }
   })().catch((err) => {
     seedPromise = null;
     console.error('Seed error:', err);
   });
   return seedPromise;
+}
+
+async function getMoneySplitConfig() {
+  try {
+    const snap = await db.collection('platformConfig').doc('global').get();
+    if (snap.exists && snap.data().moneySplitConfig) {
+      return normalizeMoneySplitConfig(snap.data().moneySplitConfig);
+    }
+  } catch {
+    // fallback to defaults
+  }
+  return DEFAULT_MONEY_SPLIT_CONFIG;
 }
 
 // Authentication middleware — verifies Firebase ID token signature!
@@ -322,8 +402,59 @@ function computeUnitPrice(product, role) {
   return Math.max(1, Math.round(base * (1 - disc / 100)));
 }
 
-// Server-side order quote calculation
-async function buildOrderQuote({ college, profile, vendor, rawItems, couponCode }) {
+// Resolve delivery distance (metres) and road-crossing flag between pickup food court & drop point
+async function resolveDeliveryDistance({ collegeId, vendor, deliveryAddress, config }) {
+  const pickupCode = String(vendor?.foodCourt || '').toUpperCase();
+  const dropId = safeStr(deliveryAddress?.id, 64);
+  const dropName = safeStr(deliveryAddress?.buildingName, 140).toLowerCase();
+  let dropLoc = null;
+  let pickupLoc = null;
+
+  const locSnap = await db.collection('campusLocations').where('collegeId', '==', collegeId).get();
+  const locs = locSnap.docs.map((d) => d.data());
+  if (dropId) dropLoc = locs.find((l) => l.id === dropId) || null;
+  if (!dropLoc && dropName) {
+    dropLoc =
+      locs.find((l) => (l.name || '').toLowerCase() === dropName) ||
+      locs.find((l) => dropName.includes((l.code || '___').toLowerCase())) ||
+      null;
+  }
+  if (pickupCode) {
+    pickupLoc = locs.find((l) => String(l.code || '').toUpperCase() === pickupCode) || null;
+  }
+
+  let distanceMeters = 250;
+  let isEstimated = true;
+  if (
+    pickupLoc && dropLoc &&
+    Number.isFinite(Number(pickupLoc.lat)) && Number.isFinite(Number(pickupLoc.lng)) &&
+    Number.isFinite(Number(dropLoc.lat)) && Number.isFinite(Number(dropLoc.lng))
+  ) {
+    distanceMeters = walkingMeters(
+      { lat: Number(pickupLoc.lat), lng: Number(pickupLoc.lng) },
+      { lat: Number(dropLoc.lat), lng: Number(dropLoc.lng) },
+      config.walkingDistanceFactor || 1.25
+    );
+    isEstimated = false;
+  } else if (dropLoc?.foodCourtDistancesM && pickupCode && dropLoc.foodCourtDistancesM[pickupCode]) {
+    distanceMeters = Number(dropLoc.foodCourtDistancesM[pickupCode]);
+    isEstimated = Boolean(dropLoc.isEstimated !== false);
+  } else if (dropLoc?.nearestDistanceM) {
+    distanceMeters = Number(dropLoc.nearestDistanceM);
+    isEstimated = Boolean(dropLoc.isEstimated !== false);
+  }
+
+  const crossesRoad = requiresRoadCrossing(pickupLoc || { code: pickupCode, zone: vendor?.zone }, dropLoc);
+  return {
+    distanceMeters: Math.max(20, Math.round(distanceMeters)),
+    pickupFoodCourt: pickupCode || dropLoc?.nearestFoodCourt || '',
+    crossesRoad,
+    isEstimated,
+  };
+}
+
+// Server-side order quote calculation (uses backend-only moneySplitConfig & distance slabs)
+async function buildOrderQuote({ college, profile, vendor, rawItems, couponCode, deliveryAddress }) {
   if (!Array.isArray(rawItems) || rawItems.length === 0) {
     throw new Error('Cart is empty.');
   }
@@ -408,42 +539,64 @@ async function buildOrderQuote({ college, profile, vendor, rawItems, couponCode 
     }
     appliedCoupon = cleanCoupon;
   } else {
-    // Auto role privilege discount if college configured it
     const pct = role === 'faculty' ? Number(college.facultyDiscountPct || 0) : Number(college.studentDiscountPct || 0);
     if (pct > 0) {
       discountAmount = Math.min(60, Math.round((subtotal * pct) / 100));
     }
   }
 
-  const deliveryFee =
-    role === 'faculty' && college.facultyFreeDelivery ? 0 : Number(college.deliveryFeeBase ?? 20);
-  const serviceFee = Number(college.serviceFeeFlat ?? 5);
-  const totalAmount = Math.max(1, Math.round(subtotal - discountAmount + deliveryFee + serviceFee));
+  const config = await getMoneySplitConfig();
+  const effectiveConfig = college.deliveryFeeSlabs
+    ? { ...config, deliveryFeeSlabs: college.deliveryFeeSlabs }
+    : config;
+  const distInfo = await resolveDeliveryDistance({
+    collegeId: college.id,
+    vendor,
+    deliveryAddress,
+    config: effectiveConfig,
+  });
 
-  const commissionRatePct = Number(vendor.commissionRatePct ?? college.commissionRatePct ?? 12);
-  const commissionAmount = Math.round(((subtotal - discountAmount) * commissionRatePct) / 100);
-  const vendorNetAmount = Math.max(0, Math.round(subtotal - discountAmount - commissionAmount));
-  const riderFeeAmount = Math.max(15, Number(college.deliveryFeeBase ?? 20));
-  const platformRevenueAmount = Math.max(0, commissionAmount + serviceFee);
+  const foodAmount = Math.max(0, Math.round((subtotal - discountAmount) * 100) / 100);
+  const feeInfo = calculateDeliveryFee(distInfo.distanceMeters, effectiveConfig);
+  const deliveryFee =
+    role === 'faculty' && college.facultyFreeDelivery ? 0 : feeInfo.fee;
+  const serviceFee = Number(college.serviceFeeFlat ?? 0);
+  const totalAmount = Math.max(1, Math.round((foodAmount + deliveryFee + serviceFee) * 100) / 100);
+
+  // Money split calculated strictly on the backend (rider always receives full distance-slab fee)
+  const moneySplit = calculateMoneySplit({
+    foodAmount,
+    distanceMeters: distInfo.distanceMeters,
+    deliveredOrderRankForDay: 0,
+    status: 'placed',
+    config: effectiveConfig,
+  });
 
   return {
     items,
     subtotal,
     discountAmount,
     couponCode: appliedCoupon,
+    foodAmount,
     deliveryFee,
     serviceFee,
     totalAmount,
-    commissionRatePct,
-    commissionAmount,
-    vendorNetAmount,
-    riderFeeAmount,
-    platformRevenueAmount,
-    estimatedMins: Math.max(12, Number(vendor.avgPrepTimeMins || 15) + 10),
+    distanceMeters: distInfo.distanceMeters,
+    distanceEstimated: distInfo.isEstimated,
+    pickupFoodCourt: distInfo.pickupFoodCourt,
+    crossesRoad: distInfo.crossesRoad,
+    commissionRatePct: moneySplit.platformPct,
+    commissionAmount: moneySplit.platformCutGross,
+    collegeCutAmount: moneySplit.collegeCut,
+    vendorNetAmount: moneySplit.vendorPayout,
+    riderFeeAmount: feeInfo.fee,
+    platformRevenueAmount: Math.round((moneySplit.platformNet + serviceFee) * 100) / 100,
+    moneySplit,
+    estimatedMins: Math.max(10, Number(vendor.avgPrepTimeMins || 15) + Math.ceil(distInfo.distanceMeters / 75) + (distInfo.crossesRoad ? 3 : 0)),
   };
 }
 
-// Intelligent Rider Dispatch Engine
+// Intelligent Zone-First Rider Dispatch Engine
 async function runDispatchEngine(order) {
   const ridersSnap = await db
     .collection('riders')
@@ -458,6 +611,9 @@ async function runDispatchEngine(order) {
     .where('status', '==', 'pending')
     .get();
   const alreadyNotified = new Set(existingReqs.docs.map((d) => d.data().riderId));
+
+  const pickupZone = order.vendorZone || 'Zone 1: Central';
+  const neighbors = PARUL_ZONE_NEIGHBORS[pickupZone] || [];
 
   const eligible = [];
   const now = Date.now();
@@ -475,19 +631,36 @@ async function runDispatchEngine(order) {
       if (idleMin > Number(r.autoTimeoutMinutes || 180)) continue;
     }
 
-    // Scoring: zone proximity + low active orders + fairness (fewer today deliveries) + rating
-    const sameZone = r.currentZone && order.vendorZone && r.currentZone === order.vendorZone;
-    const distanceKm = sameZone ? 0.6 : 1.8;
+    const riderZone = r.homeZone || r.currentZone || '';
+    const sameZone = riderZone && riderZone === pickupZone;
+    const neighborIdx = neighbors.indexOf(riderZone);
+    const proximityScore = sameZone
+      ? 60
+      : neighborIdx === 0
+      ? 40
+      : neighborIdx === 1
+      ? 30
+      : neighborIdx >= 2
+      ? 18
+      : 10;
+    const tier = sameZone ? 'home_zone' : neighborIdx >= 0 ? 'neighbour_zone' : 'other_zone';
+    const distanceKm = Math.round(((order.distanceMeters || 250) / 1000) * 100) / 100;
     const loadScore = (maxCap - active) * 25;
-    const proximityScore = sameZone ? 40 : 18;
-    const fairnessScore = Math.max(0, 20 - Number(r.completedDeliveries || 0) % 20);
+    const fairnessScore = Math.max(0, 20 - (Number(r.completedDeliveries || 0) % 20));
     const ratingScore = Number(r.rating || 4.8) * 4;
     const score = Math.round(proximityScore + loadScore + fairnessScore + ratingScore);
 
-    eligible.push({ rider: r, distanceKm, score });
+    eligible.push({ rider: r, distanceKm, score, tier, neighborIdx });
   }
 
-  eligible.sort((a, b) => b.score - a.score);
+  // Sort strictly by zone tier first (home zone → neighbouring zones), then score
+  eligible.sort((a, b) => {
+    const rank = { home_zone: 0, neighbour_zone: 1, other_zone: 2 };
+    if (rank[a.tier] !== rank[b.tier]) return rank[a.tier] - rank[b.tier];
+    if (a.tier === 'neighbour_zone' && a.neighborIdx !== b.neighborIdx) return a.neighborIdx - b.neighborIdx;
+    return b.score - a.score;
+  });
+
   const topCandidates = eligible.slice(0, 5);
   const expiresAt = new Date(now + 120_000).toISOString();
   const notifiedIds = [];
@@ -503,10 +676,14 @@ async function runDispatchEngine(order) {
       riderId: c.rider.id,
       vendorId: order.vendorId,
       vendorName: order.vendorName,
-      vendorZone: order.vendorZone || 'Central Campus',
+      vendorZone: pickupZone,
+      pickupFoodCourt: order.pickupFoodCourt || '',
+      crossesRoad: Boolean(order.crossesRoad),
+      dispatchTier: c.tier,
       dropSummary: `${order.deliveryAddress?.buildingName || 'Campus'}${order.deliveryAddress?.block ? ', ' + order.deliveryAddress.block : ''}`,
       estimatedDistanceKm: c.distanceKm,
-      payoutAmount: Number(order.riderFeeAmount || 20) + batchBonus,
+      distanceMeters: Number(order.distanceMeters || 250),
+      payoutAmount: Number(order.riderFeeAmount || 15) + batchBonus,
       score: c.score,
       status: 'pending',
       expiresAt,
@@ -519,8 +696,8 @@ async function runDispatchEngine(order) {
       recipientId: c.rider.id,
       role: 'delivery_partner',
       orderId: order.id,
-      title: `New Delivery Request · ₹${payload.payoutAmount}`,
-      body: `${order.vendorName} → ${payload.dropSummary} (${c.distanceKm} km)`,
+      title: `New Delivery · ₹${payload.payoutAmount}${order.crossesRoad ? ' (Road Crossing)' : ''}`,
+      body: `${order.vendorName}${order.pickupFoodCourt ? ` (${order.pickupFoodCourt})` : ''} → ${payload.dropSummary} (${payload.distanceMeters} m)`,
       type: 'dispatch',
     });
   }
@@ -529,7 +706,11 @@ async function runDispatchEngine(order) {
     dispatchCandidates: FieldValue.arrayUnion(...notifiedIds),
     updatedAt: nowIso(),
   });
-  return { notifiedCount: notifiedIds.length, riderIds: notifiedIds };
+  return {
+    notifiedCount: notifiedIds.length,
+    riderIds: notifiedIds,
+    candidates: topCandidates.map((c) => ({ id: c.rider.id, tier: c.tier, score: c.score })),
+  };
 }
 
 // ==========================================
@@ -1160,8 +1341,11 @@ app.post('/api/auth/onboard', requireAuth, async (req, res) => {
     (d) => emailDomain === d.toLowerCase() || emailDomain.endsWith(`.${d.toLowerCase()}`)
   );
 
-  // Never self-verify arbitrary users!
-  const verificationStatus = 'pending';
+  // Role access rule:
+  // - Customers (student / faculty) get access immediately on first authenticated sign-in.
+  // - Delivery partners and vendors stay pending until approved by the college administrator.
+  // - Admin roles can only be assigned by the Super Admin.
+  const verificationStatus = ['student', 'faculty'].includes(requestedRole) ? 'verified' : 'pending';
   const profile = {
     uid,
     email,
@@ -1304,6 +1488,7 @@ app.post('/api/orders/quote', requireAuth, async (req, res) => {
       vendor: vSnap.data(),
       rawItems: req.body.items,
       couponCode: req.body.couponCode,
+      deliveryAddress: req.body.deliveryAddress,
     });
     res.json(quote);
   } catch (err) {
@@ -1370,6 +1555,7 @@ app.post('/api/orders', requireAuth, requireOtpVerified, async (req, res) => {
       vendor,
       rawItems: req.body.items,
       couponCode: req.body.couponCode,
+      deliveryAddress: req.body.deliveryAddress,
     });
 
     if (quote.subtotal < Number(vendor.minOrderAmount || 0)) {
@@ -2428,41 +2614,123 @@ app.post('/api/rider/orders/:id/out-for-delivery', requireAuth, async (req, res)
   res.json({ ok: true, status: 'out_for_delivery' });
 });
 
+app.put('/api/rider/home-zone', requireAuth, async (req, res) => {
+  const uid = req.authUser.uid;
+  const homeZone = safeStr(req.body.homeZone, 80);
+  if (!homeZone) return res.status(400).json({ error: 'Select a valid home zone.' });
+  const rRef = db.collection('riders').doc(uid);
+  const rSnap = await rRef.get();
+  if (!rSnap.exists) return res.status(404).json({ error: 'Delivery partner profile not found.' });
+  await rRef.update({ homeZone, currentZone: homeZone, updatedAt: nowIso() });
+  res.json({ ok: true, homeZone });
+});
+
 app.post('/api/rider/orders/:id/deliver', requireAuth, async (req, res) => {
   const id = safeStr(req.params.id, 64);
   const otp = safeStr(req.body.otp, 10);
-  const [ordSnap, secSnap] = await Promise.all([
-    db.collection('orders').doc(id).get(),
-    db.collection('orderSecrets').doc(id).get(),
-  ]);
-  if (!ordSnap.exists || !secSnap.exists) return res.status(404).json({ error: 'Order not found.' });
-  const order = ordSnap.data();
-  if (order.riderId !== req.authUser.uid) return res.status(403).json({ error: 'Not assigned to this order.' });
-  if (order.status === 'delivered') return res.json({ ok: true, alreadyDelivered: true });
-  if (otp !== secSnap.data().deliveryOtp) {
+  const [ordRef, secRef] = [db.collection('orders').doc(id), db.collection('orderSecrets').doc(id)];
+  const [ordSnapPre, secSnapPre] = await Promise.all([ordRef.get(), secRef.get()]);
+  if (!ordSnapPre.exists || !secSnapPre.exists) return res.status(404).json({ error: 'Order not found.' });
+  const preOrder = ordSnapPre.data();
+  if (preOrder.riderId !== req.authUser.uid) return res.status(403).json({ error: 'Not assigned to this order.' });
+  if (preOrder.status === 'delivered') return res.json({ ok: true, alreadyDelivered: true, moneySplit: preOrder.moneySplit });
+  if (otp !== secSnapPre.data().deliveryOtp) {
     return res.status(400).json({ error: 'Invalid Delivery OTP. Ask the customer for their 4-digit code.' });
   }
 
+  const config = await getMoneySplitConfig();
+  const cSnap = await db.collection('colleges').doc(preOrder.collegeId).get();
+  const effectiveConfig = cSnap.exists && cSnap.data().deliveryFeeSlabs
+    ? { ...config, deliveryFeeSlabs: cSnap.data().deliveryFeeSlabs }
+    : config;
   const ts = nowIso();
-  const riderEarn = Number(order.riderFeeAmount || 20);
-  const batch = db.batch();
-  batch.update(ordSnap.ref, {
-    status: 'delivered',
-    deliveredAt: ts,
-    statusHistory: FieldValue.arrayUnion({ status: 'delivered', at: ts, byRole: 'delivery_partner', note: 'Delivery OTP verified' }),
-    updatedAt: ts,
+  const istDay = getIstDateKey(ts);
+  const statsRef = db.collection('vendorDailyStats').doc(`${preOrder.vendorId}_${istDay}`);
+  const riderRef = db.collection('riders').doc(req.authUser.uid);
+
+  let finalSplit;
+  let order;
+  let alreadyDone = false;
+
+  // Atomic transaction guarantees two orders delivered simultaneously can NEVER both claim the 10th reward!
+  await db.runTransaction(async (tx) => {
+    const [freshOrdSnap, statsSnap] = await Promise.all([tx.get(ordRef), tx.get(statsRef)]);
+    if (!freshOrdSnap.exists) throw new Error('Order not found.');
+    order = freshOrdSnap.data();
+    if (order.status === 'delivered') {
+      alreadyDone = true;
+      finalSplit = order.moneySplit;
+      return;
+    }
+    if (['cancelled', 'rejected'].includes(order.status)) {
+      throw new Error('Cannot deliver a cancelled or rejected order.');
+    }
+
+    const prevCount = statsSnap.exists ? Number(statsSnap.data().deliveredCount || 0) : 0;
+    const nextCount = prevCount + 1;
+    const foodAmount = Number(order.foodAmount ?? Math.max(0, Number(order.subtotal || 0) - Number(order.discountAmount || 0)));
+    const distanceMeters = Number(order.distanceMeters || 250);
+
+    finalSplit = calculateMoneySplit({
+      foodAmount,
+      distanceMeters,
+      deliveredOrderRankForDay: nextCount,
+      status: 'delivered',
+      config: effectiveConfig,
+      istDay,
+    });
+
+    const prevRewards = statsSnap.exists ? Number(statsSnap.data().vendorRewardsINR || 0) : 0;
+    const prevFoodGmv = statsSnap.exists ? Number(statsSnap.data().foodGmvINR || 0) : 0;
+
+    tx.set(statsRef, {
+      vendorId: order.vendorId,
+      collegeId: order.collegeId,
+      istDay,
+      deliveredCount: nextCount,
+      vendorRewardsINR: Math.round((prevRewards + finalSplit.vendorReward) * 100) / 100,
+      foodGmvINR: Math.round((prevFoodGmv + foodAmount) * 100) / 100,
+      updatedAt: ts,
+    }, { merge: true });
+
+    tx.update(ordRef, {
+      status: 'delivered',
+      deliveredAt: ts,
+      istDay,
+      moneySplit: finalSplit,
+      commissionRatePct: finalSplit.platformPct,
+      commissionAmount: finalSplit.platformCutGross,
+      collegeCutAmount: finalSplit.collegeCut,
+      vendorRewardAmount: finalSplit.vendorReward,
+      vendorNetAmount: finalSplit.vendorPayout,
+      riderFeeAmount: finalSplit.riderPayout,
+      platformRevenueAmount: Math.round((finalSplit.platformNet + Number(order.serviceFee || 0)) * 100) / 100,
+      statusHistory: FieldValue.arrayUnion({
+        status: 'delivered',
+        at: ts,
+        byRole: 'delivery_partner',
+        note: finalSplit.vendorRewardApplied
+          ? `Delivery OTP verified · #${nextCount} order today (+₹${finalSplit.vendorReward} vendor reward)`
+          : `Delivery OTP verified · #${nextCount} order today`,
+      }),
+      updatedAt: ts,
+    });
+
+    tx.update(riderRef, {
+      activeOrderCount: FieldValue.increment(-1),
+      completedDeliveries: FieldValue.increment(1),
+      todayEarnings: FieldValue.increment(finalSplit.riderPayout),
+      weeklyEarnings: FieldValue.increment(finalSplit.riderPayout),
+      monthlyEarnings: FieldValue.increment(finalSplit.riderPayout),
+      pendingPayout: FieldValue.increment(finalSplit.riderPayout),
+      totalEarnings: FieldValue.increment(finalSplit.riderPayout),
+      updatedAt: ts,
+    });
   });
-  batch.update(db.collection('riders').doc(req.authUser.uid), {
-    activeOrderCount: FieldValue.increment(-1),
-    completedDeliveries: FieldValue.increment(1),
-    todayEarnings: FieldValue.increment(riderEarn),
-    weeklyEarnings: FieldValue.increment(riderEarn),
-    monthlyEarnings: FieldValue.increment(riderEarn),
-    pendingPayout: FieldValue.increment(riderEarn),
-    totalEarnings: FieldValue.increment(riderEarn),
-    updatedAt: ts,
-  });
-  await batch.commit();
+
+  if (alreadyDone) {
+    return res.json({ ok: true, alreadyDelivered: true, moneySplit: finalSplit });
+  }
 
   // Immutable financial ledger entries
   await Promise.all([
@@ -2472,8 +2740,8 @@ app.post('/api/rider/orders/:id/deliver', requireAuth, async (req, res) => {
       partyId: req.authUser.uid,
       partyType: 'rider',
       entryType: 'rider_earning',
-      amount: riderEarn,
-      note: `Completed delivery ${order.orderNumber}`,
+      amount: finalSplit.riderPayout,
+      note: `Completed ${order.orderNumber} (${finalSplit.distanceMeters}m slab)`,
     }),
     recordLedger({
       collegeId: order.collegeId,
@@ -2481,17 +2749,26 @@ app.post('/api/rider/orders/:id/deliver', requireAuth, async (req, res) => {
       partyId: order.vendorOwnerId,
       partyType: 'vendor',
       entryType: 'vendor_earning',
-      amount: order.vendorNetAmount,
-      note: `Net earning after ${order.commissionRatePct}% commission on ${order.orderNumber}`,
+      amount: finalSplit.vendorPayout,
+      note: `Order #${finalSplit.vendorDailyDeliveredCount} on ${istDay}: food ₹${finalSplit.foodAmount} - ₹${finalSplit.collegeCut} college - ${finalSplit.platformPct}% platform${finalSplit.vendorReward > 0 ? ` + ₹${finalSplit.vendorReward} reward` : ''}`,
+    }),
+    recordLedger({
+      collegeId: order.collegeId,
+      orderId: id,
+      partyId: order.collegeId,
+      partyType: 'college',
+      entryType: 'college_fixed_cut',
+      amount: finalSplit.collegeCut,
+      note: `Fixed ₹${finalSplit.collegeCut} college share on ${order.orderNumber}`,
     }),
     recordLedger({
       collegeId: order.collegeId,
       orderId: id,
       partyId: 'platform',
       partyType: 'platform',
-      entryType: 'platform_commission',
-      amount: order.platformRevenueAmount,
-      note: `Commission + service fee on ${order.orderNumber}`,
+      entryType: 'platform_commission_net',
+      amount: finalSplit.platformNet,
+      note: `${finalSplit.platformPct}% gross (₹${finalSplit.platformCutGross})${finalSplit.vendorReward > 0 ? ` minus ₹${finalSplit.vendorReward} milestone reward` : ''} on ${order.orderNumber}`,
     }),
     notifyUser({
       collegeId: order.collegeId,
@@ -2505,8 +2782,10 @@ app.post('/api/rider/orders/:id/deliver', requireAuth, async (req, res) => {
       recipientId: order.vendorOwnerId,
       role: 'vendor',
       orderId: id,
-      title: `Order ${order.orderNumber} Completed`,
-      body: `₹${order.vendorNetAmount} net credited to your ledger.`,
+      title: finalSplit.vendorRewardApplied
+        ? `Order ${order.orderNumber} Completed (+₹${finalSplit.vendorReward} Reward!)`
+        : `Order ${order.orderNumber} Completed`,
+      body: `₹${finalSplit.vendorPayout} net credited (#${finalSplit.vendorDailyDeliveredCount} delivered today in IST).`,
     }),
     writeAudit({
       collegeId: order.collegeId,
@@ -2514,11 +2793,11 @@ app.post('/api/rider/orders/:id/deliver', requireAuth, async (req, res) => {
       action: 'ORDER_DELIVERED',
       resourceType: 'order',
       resourceId: id,
-      details: `Delivered ${order.orderNumber} via OTP verification`,
+      details: `Delivered ${order.orderNumber} | Split: vendor ₹${finalSplit.vendorPayout}, rider ₹${finalSplit.riderPayout}, college ₹${finalSplit.collegeCut}, platform net ₹${finalSplit.platformNet}${finalSplit.vendorRewardApplied ? ` (REWARD #${finalSplit.vendorDailyDeliveredCount})` : ''}`,
     }),
   ]);
 
-  res.json({ ok: true, status: 'delivered', earned: riderEarn });
+  res.json({ ok: true, status: 'delivered', earned: finalSplit.riderPayout, moneySplit: finalSplit });
 });
 
 app.post('/api/payouts/request', requireAuth, requireOtpVerified, async (req, res) => {
@@ -2708,12 +2987,21 @@ app.get('/api/admin/overview', requireAuth, async (req, res) => {
 
   const colleges = colSnap.docs.map((d) => d.data()).filter((c) => superMode || c.id === req.profile.collegeId);
   const orders = ordSnap.docs.map((d) => d.data()).sort((a, b) => (b.createdAt || '').localeCompare(a.createdAt || ''));
+  const deliveredOrders = orders.filter((o) => o.status === 'delivered');
   const gmv = orders.filter((o) => !['cancelled', 'rejected'].includes(o.status)).reduce((s, o) => s + Number(o.totalAmount || 0), 0);
-  const platformRevenue = orders.filter((o) => o.status === 'delivered').reduce((s, o) => s + Number(o.platformRevenueAmount || 0), 0);
+  const platformRevenue = deliveredOrders.reduce((s, o) => s + Number(o.moneySplit?.platformNet ?? o.platformRevenueAmount ?? 0), 0);
+  const collegeCutTotal = deliveredOrders.reduce((s, o) => s + Number(o.moneySplit?.collegeCut ?? o.collegeCutAmount ?? 0), 0);
+  const vendorRewardsTotal = deliveredOrders.reduce((s, o) => s + Number(o.moneySplit?.vendorReward ?? o.vendorRewardAmount ?? 0), 0);
+  const riderPayoutsTotal = deliveredOrders.reduce((s, o) => s + Number(o.moneySplit?.riderPayout ?? o.riderFeeAmount ?? 0), 0);
+  const vendorPayoutsTotal = deliveredOrders.reduce((s, o) => s + Number(o.moneySplit?.vendorPayout ?? o.vendorNetAmount ?? 0), 0);
+  const moneySplitConfig = await getMoneySplitConfig();
+  const istDay = getIstDateKey();
 
   res.json({
     scope: superMode ? 'super_admin' : 'college_admin',
     activeCollegeId: filterCollegeId || 'all',
+    istDay,
+    moneySplitConfig,
     metrics: {
       collegesCount: colleges.length,
       totalUsers: userSnap.size,
@@ -2724,8 +3012,13 @@ app.get('/api/admin/overview', requireAuth, async (req, res) => {
       onlineRiders: ridSnap.docs.filter((d) => d.data().isOnline && !d.data().isPaused).length,
       ordersCount: orders.length,
       activeOrders: orders.filter((o) => !['delivered', 'cancelled', 'rejected'].includes(o.status)).length,
-      gmv,
-      platformRevenue,
+      deliveredCount: deliveredOrders.length,
+      gmv: Math.round(gmv * 100) / 100,
+      platformRevenue: Math.round(platformRevenue * 100) / 100,
+      collegeCutTotal: Math.round(collegeCutTotal * 100) / 100,
+      vendorRewardsTotal: Math.round(vendorRewardsTotal * 100) / 100,
+      riderPayoutsTotal: Math.round(riderPayoutsTotal * 100) / 100,
+      vendorPayoutsTotal: Math.round(vendorPayoutsTotal * 100) / 100,
       openTickets: tktSnap.docs.filter((d) => d.data().status !== 'resolved').length,
       pendingPayouts: paySnap.docs.filter((d) => d.data().status === 'requested').length,
     },
@@ -2970,6 +3263,144 @@ app.post('/api/admin/locations', requireAuth, async (req, res) => {
   };
   await db.collection('campusLocations').doc(id).set(doc);
   res.status(201).json({ location: doc });
+});
+
+// Drop real GPS pin on any delivery point, food court, or gate
+app.put('/api/admin/locations/:id/pin', requireAuth, async (req, res) => {
+  const locId = safeStr(req.params.id, 64);
+  const lRef = db.collection('campusLocations').doc(locId);
+  const lSnap = await lRef.get();
+  if (!lSnap.exists) return res.status(404).json({ error: 'Campus location not found.' });
+  const loc = lSnap.data();
+  if (!isCollegeAdminOf(req.profile, loc.collegeId)) {
+    return res.status(403).json({ error: 'Cross-college GPS pin update denied.' });
+  }
+  const lat = Number(req.body.lat);
+  const lng = Number(req.body.lng);
+  if (!Number.isFinite(lat) || !Number.isFinite(lng) || lat < -90 || lat > 90 || lng < -180 || lng > 180) {
+    return res.status(400).json({ error: 'Enter valid latitude (-90..90) and longitude (-180..180).' });
+  }
+  const updates = {
+    lat: Math.round(lat * 1e7) / 1e7,
+    lng: Math.round(lng * 1e7) / 1e7,
+    gpsPinnedAt: nowIso(),
+    gpsPinnedBy: req.authUser.email,
+    updatedAt: nowIso(),
+  };
+  await lRef.update(updates);
+  await writeAudit({
+    collegeId: loc.collegeId,
+    actor: { uid: req.authUser.uid, email: req.authUser.email, role: req.profile?.role || 'admin' },
+    action: 'LOCATION_GPS_PINNED',
+    resourceType: 'campusLocation',
+    resourceId: locId,
+    details: `Pinned ${loc.name} to (${updates.lat}, ${updates.lng})`,
+  });
+  res.json({ ok: true, location: { ...loc, ...updates } });
+});
+
+// Recalculate real walking distances from GPS-pinned food courts F1-F8 to every pinned delivery point
+app.post('/api/admin/locations/recalculate-distances', requireAuth, async (req, res) => {
+  const collegeId = isSuperAdmin(req.profile) ? safeStr(req.body.collegeId || 'parul-university', 64) : req.profile?.collegeId;
+  if (!isCollegeAdminOf(req.profile, collegeId)) {
+    return res.status(403).json({ error: 'Admin access required.' });
+  }
+  const cfg = await getMoneySplitConfig();
+  const snap = await db.collection('campusLocations').where('collegeId', '==', collegeId).get();
+  const locs = snap.docs.map((d) => ({ ref: d.ref, data: d.data() }));
+  const pinnedFoodCourts = locs.filter(
+    (x) =>
+      (x.data.isFoodCourt || /^F[1-8]$/i.test(x.data.code || '')) &&
+      !x.data.isMess &&
+      Number.isFinite(Number(x.data.lat)) &&
+      Number.isFinite(Number(x.data.lng))
+  );
+  if (pinnedFoodCourts.length === 0) {
+    return res.status(400).json({ error: 'Pin at least one food court (F1–F8) with GPS coordinates first.' });
+  }
+
+  let updatedCount = 0;
+  const factor = cfg.walkingDistanceFactor || 1.25;
+  for (const item of locs) {
+    const d = item.data;
+    if (d.isFoodCourt || d.isGate || d.isMess) continue;
+    if (!Number.isFinite(Number(d.lat)) || !Number.isFinite(Number(d.lng))) continue;
+
+    const pairs = pinnedFoodCourts
+      .map((fc) => ({
+        code: String(fc.data.code || fc.data.name).toUpperCase(),
+        meters: walkingMeters(
+          { lat: Number(fc.data.lat), lng: Number(fc.data.lng) },
+          { lat: Number(d.lat), lng: Number(d.lng) },
+          factor
+        ),
+        crossesRoad: requiresRoadCrossing(fc.data, d),
+      }))
+      .sort((a, b) => a.meters - b.meters);
+
+    const foodCourtDistancesM = { ...(d.foodCourtDistancesM || {}) };
+    for (const p of pairs) foodCourtDistancesM[p.code] = p.meters;
+    const nearest = pairs[0];
+    const second = pairs[1];
+
+    await item.ref.update({
+      foodCourtDistancesM,
+      nearestFoodCourt: nearest?.code || d.nearestFoodCourt || '',
+      nearestDistanceM: nearest?.meters ?? d.nearestDistanceM,
+      secondFoodCourt: second?.code || d.secondFoodCourt || '',
+      secondDistanceM: second?.meters ?? d.secondDistanceM,
+      secondCrossesRoad: Boolean(second?.crossesRoad),
+      isEstimated: false,
+      recalculatedAt: nowIso(),
+    });
+    updatedCount += 1;
+  }
+
+  await writeAudit({
+    collegeId,
+    actor: { uid: req.authUser.uid, email: req.authUser.email, role: req.profile?.role || 'admin' },
+    action: 'DISTANCES_RECALCULATED',
+    resourceType: 'campusLocations',
+    resourceId: collegeId,
+    details: `Recalculated walking distances for ${updatedCount} pinned delivery points using ${pinnedFoodCourts.length} food court pins (factor=${factor})`,
+  });
+  res.json({ ok: true, updatedCount, pinnedFoodCourts: pinnedFoodCourts.length, walkingDistanceFactor: factor });
+});
+
+app.get('/api/admin/money-split-config', requireAuth, async (_req, res) => {
+  const moneySplitConfig = await getMoneySplitConfig();
+  res.json({ moneySplitConfig, istDay: getIstDateKey() });
+});
+
+app.put('/api/admin/money-split-config', requireAuth, async (req, res) => {
+  if (!isSuperAdmin(req.profile)) {
+    return res.status(403).json({ error: 'Only Super Admin can edit money split and delivery slab rules.' });
+  }
+  const normalized = normalizeMoneySplitConfig(req.body.moneySplitConfig || req.body);
+  await db.collection('platformConfig').doc('global').set({
+    moneySplitConfig: normalized,
+    updatedAt: nowIso(),
+    updatedBy: req.authUser.email,
+  }, { merge: true });
+
+  // Also sync Parul/college deliveryFeeSlabs if requested
+  if (req.body.collegeId) {
+    const cRef = db.collection('colleges').doc(safeStr(req.body.collegeId, 64));
+    const cSnap = await cRef.get();
+    if (cSnap.exists) {
+      await cRef.update({ deliveryFeeSlabs: normalized.deliveryFeeSlabs, updatedAt: nowIso() });
+    }
+  }
+
+  await writeAudit({
+    collegeId: 'platform',
+    actor: { uid: req.authUser.uid, email: req.authUser.email, role: 'super_admin' },
+    action: 'MONEY_SPLIT_UPDATED',
+    resourceType: 'platformConfig',
+    resourceId: 'global',
+    details: `College ₹${normalized.collegeFixedCutINR} | Reward ₹${normalized.vendorRewardAmountINR} every ${normalized.vendorRewardEveryN} orders`,
+  });
+  res.json({ ok: true, moneySplitConfig: normalized });
 });
 
 app.post('/api/admin/coupons', requireAuth, async (req, res) => {

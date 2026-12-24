@@ -159,6 +159,7 @@ export function CustomerApp() {
             collegeId: activeCollege.id,
             vendorId: cart[0].product.vendorId,
             couponCode: couponInput.trim(),
+            deliveryAddress: selectedAddress,
             items: cart.map((i) => ({
               productId: i.product.id,
               qty: i.qty,
@@ -175,7 +176,7 @@ export function CustomerApp() {
       }
     }, 250);
     return () => clearTimeout(timer);
-  }, [cartOpen, cart, couponInput, activeCollege, authUser]);
+  }, [cartOpen, cart, couponInput, activeCollege, authUser, selectedAddress]);
 
   const handlePlaceOrder = async () => {
     if (!authUser) {
@@ -1089,11 +1090,20 @@ export function CustomerApp() {
             <div className="rounded-2xl bg-slate-50 dark:bg-slate-800/60 p-4 space-y-1.5 text-xs">
               <div className="flex justify-between"><span>Item Subtotal</span><span className="font-semibold">{formatINR(quote?.subtotal ?? cartSubtotal)}</span></div>
               <div className="flex justify-between text-emerald-600 dark:text-emerald-400"><span>Discount {quote?.couponCode ? `(${quote.couponCode})` : ''}</span><span className="font-semibold">-{formatINR(quote?.discountAmount ?? 0)}</span></div>
-              <div className="flex justify-between"><span>Campus Delivery Fee</span><span className="font-semibold">{(quote?.deliveryFee ?? activeCollege?.deliveryFeeBase) === 0 ? 'FREE' : formatINR(quote?.deliveryFee ?? activeCollege?.deliveryFeeBase ?? 20)}</span></div>
-              <div className="flex justify-between"><span>Platform Service Fee</span><span className="font-semibold">{formatINR(quote?.serviceFee ?? activeCollege?.serviceFeeFlat ?? 5)}</span></div>
+              <div className="flex justify-between items-center gap-2">
+                <span className="flex flex-wrap items-center gap-1.5">
+                  <span>Delivery Fee{quote?.distanceMeters ? ` (${quote.distanceMeters}m${quote.distanceEstimated ? ' est.' : ''})` : ''}</span>
+                  {quote?.pickupFoodCourt && <span className="rounded bg-slate-200 dark:bg-slate-700 px-1.5 py-0.5 text-[10px] font-bold">{quote.pickupFoodCourt}</span>}
+                  {quote?.crossesRoad && <span className="rounded bg-amber-200 dark:bg-amber-900/60 text-amber-900 dark:text-amber-200 px-1.5 py-0.5 text-[10px] font-bold">Road Crossing</span>}
+                </span>
+                <span className="font-semibold shrink-0">{(quote?.deliveryFee ?? activeCollege?.deliveryFeeBase) === 0 ? 'FREE' : formatINR(quote?.deliveryFee ?? activeCollege?.deliveryFeeBase ?? 15)}</span>
+              </div>
+              {Number(quote?.serviceFee ?? activeCollege?.serviceFeeFlat ?? 0) > 0 && (
+                <div className="flex justify-between"><span>Platform Service Fee</span><span className="font-semibold">{formatINR(quote?.serviceFee ?? activeCollege?.serviceFeeFlat ?? 0)}</span></div>
+              )}
               <div className="flex justify-between text-base font-extrabold border-t border-slate-200 dark:border-slate-700 pt-2 mt-2">
                 <span>To Pay</span>
-                <span>{formatINR(quote?.totalAmount ?? (cartSubtotal + (activeCollege?.deliveryFeeBase ?? 20) + (activeCollege?.serviceFeeFlat ?? 5)))}</span>
+                <span>{formatINR(quote?.totalAmount ?? (cartSubtotal + (activeCollege?.deliveryFeeBase ?? 15)))}</span>
               </div>
             </div>
 

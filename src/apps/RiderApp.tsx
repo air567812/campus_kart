@@ -245,12 +245,22 @@ export function RiderApp() {
                 </div>
                 <div className="flex flex-wrap items-center gap-2">
                   <select
-                    value={rider.currentZone}
-                    onChange={(e) => toggleAvailability({ currentZone: e.target.value })}
+                    aria-label="Rider Home Zone"
+                    value={rider.homeZone || rider.currentZone}
+                    onChange={async (e) => {
+                      const z = e.target.value;
+                      try {
+                        await apiRequest('/api/rider/home-zone', { method: 'PUT', body: JSON.stringify({ homeZone: z }) });
+                        toast(`Home zone set to ${z}`, 'success', 'Orders in this zone will be offered to you first.');
+                        await loadDashboard();
+                      } catch (err: any) {
+                        toast('Could not update home zone', 'error', err?.message);
+                      }
+                    }}
                     className="rounded-xl bg-white/15 border border-white/25 px-3 py-2 text-xs font-bold text-white outline-none"
                   >
-                    {(activeCollege?.deliveryZones || ['Main Food Court', 'Hostel Zone A', 'Academic Block PIT']).map((z) => (
-                      <option key={z} value={z} className="text-slate-900">{z}</option>
+                    {(activeCollege?.deliveryZones || ['Zone 1: Central', 'Zone 2: Across the Road', 'Zone 3: Middle', 'Zone 4: South-East End', 'Zone 5: North Side']).map((z) => (
+                      <option key={z} value={z} className="text-slate-900">Home: {z}</option>
                     ))}
                   </select>
                   {rider.isOnline && (

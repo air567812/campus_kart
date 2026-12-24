@@ -18,7 +18,7 @@ const APKS = [
   {
     name: 'CampusKart Customer App',
     pkg: 'in.campuskart.customer',
-    version: 'v1.1.0',
+    version: 'v1.2.0',
     size: '49 KB',
     audience: 'Students & Faculty',
     href: '/downloads/CampusKart-Customer.apk',
@@ -36,7 +36,7 @@ const APKS = [
   {
     name: 'CampusKart Delivery Partner',
     pkg: 'in.campuskart.rider',
-    version: 'v1.1.0',
+    version: 'v1.2.0',
     size: '61 KB',
     audience: 'Student Riders & Staff',
     href: '/downloads/CampusKart-Rider.apk',
@@ -54,7 +54,7 @@ const APKS = [
   {
     name: 'CampusKart Vendor Studio',
     pkg: 'in.campuskart.vendor',
-    version: 'v1.1.0',
+    version: 'v1.2.0',
     size: '41 KB',
     audience: 'Restaurants, Stalls & Shops',
     href: '/downloads/CampusKart-Vendor.apk',
@@ -94,7 +94,7 @@ export function DownloadAppsPage() {
         <section className="rounded-3xl bg-gradient-to-br from-slate-900 via-slate-900 to-orange-950 text-white p-6 sm:p-10 shadow-xl border border-slate-800">
           <div className="max-w-2xl space-y-4">
             <div className="inline-flex items-center gap-2 rounded-full bg-white/10 border border-white/15 px-3 py-1 text-xs font-bold text-orange-300">
-              <Smartphone className="h-3.5 w-3.5" /> Official Android Apps · v1.1.0 · Target SDK 35
+              <Smartphone className="h-3.5 w-3.5" /> Official Android Apps · v1.2.0 · Target SDK 35
             </div>
             <h1 className="text-3xl sm:text-4xl font-extrabold tracking-tight leading-tight">
               Download All Three CampusKart Apps

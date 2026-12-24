@@ -23,7 +23,8 @@ import { formatINR, formatTimeAgo } from '../lib/format';
 import { useCampusKart } from '../lib/store';
 import { BrandMark, Button, Card, EcosystemNavBar, EmptyState, Modal, StatTile, StatusBadge, ThemeToggle } from '../components/ui';
 import { ContactOtpGate } from '../components/ContactOtpGate';
-import type { AuditLog, CampusLocation, College, Coupon, Order, PayoutRecord, RiderProfile, SupportTicket, UserProfile, Vendor } from '../lib/types';
+import { CampusGpsPinManager, MoneySplitConfigEditor } from '../components/CampusGpsAndSplitTools';
+import type { AuditLog, CampusLocation, College, Coupon, MoneySplitConfig, Order, PayoutRecord, RiderProfile, SupportTicket, UserProfile, Vendor } from '../lib/types';
 
 export function AdminPortal() {
   const { authUser, profile, openAuthModal, toast, refreshCatalog } = useCampusKart();
@@ -33,6 +34,8 @@ export function AdminPortal() {
   const [ticketReplies, setTicketReplies] = useState<Record<string, string>>({});
   const [data, setData] = useState<{
     scope: 'super_admin' | 'college_admin';
+    istDay?: string;
+    moneySplitConfig?: MoneySplitConfig;
     metrics: any;
     colleges: College[];
     users: UserProfile[];
@@ -337,9 +340,17 @@ export function AdminPortal() {
               <div className="space-y-6">
                 <div className="grid grid-cols-2 lg:grid-cols-4 gap-3 sm:gap-4">
                   <StatTile label="Colleges Active" value={data.metrics.collegesCount} sub={data.scope === 'super_admin' ? 'Ecosystem wide' : 'Isolated tenant'} icon={<Building2 className="h-5 w-5" />} tone="sky" />
-                  <StatTile label="Platform GMV" value={formatINR(data.metrics.gmv)} sub={`Revenue ${formatINR(data.metrics.platformRevenue)}`} icon={<IndianRupee className="h-5 w-5" />} tone="emerald" />
-                  <StatTile label="Total Orders" value={data.metrics.ordersCount} sub={`${data.metrics.activeOrders} active now`} icon={<Receipt className="h-5 w-5" />} tone="orange" />
+                  <StatTile label="Platform GMV" value={formatINR(data.metrics.gmv)} sub={`Platform Net ${formatINR(data.metrics.platformRevenue)}`} icon={<IndianRupee className="h-5 w-5" />} tone="emerald" />
+                  <StatTile label="Total Orders" value={data.metrics.ordersCount} sub={`${data.metrics.activeOrders} active · ${data.metrics.deliveredCount ?? 0} delivered`} icon={<Receipt className="h-5 w-5" />} tone="orange" />
                   <StatTile label="Pending Approvals" value={(data.metrics.pendingUsers || 0) + (data.metrics.pendingVendors || 0)} sub={`${data.metrics.onlineRiders} riders online`} icon={<Users className="h-5 w-5" />} tone="amber" />
+                </div>
+
+                {/* Earnings Split Summary (College, Platform, Vendor, Rider) */}
+                <div className="grid grid-cols-2 lg:grid-cols-4 gap-3 sm:gap-4">
+                  <StatTile label="College Cut" value={formatINR(data.metrics.collegeCutTotal ?? 0)} sub={`Fixed ₹${data.moneySplitConfig?.collegeFixedCutINR ?? 5}/order`} icon={<Building2 className="h-5 w-5" />} tone="indigo" />
+                  <StatTile label="Vendor Payouts" value={formatINR(data.metrics.vendorPayoutsTotal ?? 0)} sub={`Rewards paid ${formatINR(data.metrics.vendorRewardsTotal ?? 0)}`} icon={<Store className="h-5 w-5" />} tone="emerald" />
+                  <StatTile label="Rider Payouts" value={formatINR(data.metrics.riderPayoutsTotal ?? 0)} sub="100% of distance fee" icon={<Bike className="h-5 w-5" />} tone="sky" />
+                  <StatTile label="IST Day Reset" value={data.istDay || 'IST'} sub={`+₹${data.moneySplitConfig?.vendorRewardAmountINR ?? 20} every ${data.moneySplitConfig?.vendorRewardEveryN ?? 10}th order`} icon={<Tag className="h-5 w-5" />} tone="orange" />
                 </div>
 
                 <Card className="p-5">
@@ -574,33 +585,22 @@ export function AdminPortal() {
             )}
 
             {tab === 'campus' && (
-              <div className="grid lg:grid-cols-2 gap-6">
-                <Card className="p-5 space-y-3">
-                  <div className="flex items-center justify-between">
-                    <div className="flex items-center gap-2 font-extrabold"><MapPin className="h-4 w-4 text-orange-500" /> Hostels &amp; Buildings</div>
-                    <Button size="sm" onClick={() => setNewLocModal(true)}><Plus className="h-3.5 w-3.5" /> Add</Button>
+              <div className="space-y-6">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <div className="text-xs text-slate-500">
+                    Parul University pin: <strong className="font-mono">22.2876424, 73.3646937</strong> · Limda, Waghodia, Vadodara 391760
                   </div>
-                  {data.locations.map((l) => (
-                    <div key={l.id} className="rounded-xl bg-slate-50 dark:bg-slate-800/60 p-3 text-xs flex justify-between items-center gap-2">
-                      <div>
-                        <div className="font-bold">{l.name}</div>
-                        <div className="text-slate-500">{l.type} · {l.zone} · Blocks: {l.blocks.join(', ')}</div>
-                      </div>
-                      <div className="flex items-center gap-2 shrink-0">
-                        <span className="font-mono text-[10px] text-slate-400">{l.collegeId}</span>
-                        <button
-                          type="button"
-                          onClick={() => handleAdminDelete(`/api/admin/locations/${encodeURIComponent(l.id)}`, `location "${l.name}"`)}
-                          className="p-1.5 rounded-lg text-slate-400 hover:text-rose-500 hover:bg-rose-50 dark:hover:bg-rose-500/10 cursor-pointer"
-                          aria-label={`Delete ${l.name}`}
-                          title="Delete location"
-                        >
-                          <Trash2 className="h-3.5 w-3.5" />
-                        </button>
-                      </div>
-                    </div>
-                  ))}
-                </Card>
+                  <Button size="sm" onClick={() => setNewLocModal(true)}><Plus className="h-3.5 w-3.5" /> Add Custom Location</Button>
+                </div>
+                <CampusGpsPinManager
+                  collegeId={filterCollegeId || data.colleges[0]?.id || 'parul-university'}
+                  locations={data.locations}
+                  onChanged={async () => {
+                    await loadOverview();
+                    await refreshCatalog();
+                  }}
+                  onDelete={handleAdminDelete}
+                />
 
                 <Card className="p-5 space-y-3">
                   <div className="flex items-center justify-between">
@@ -632,38 +632,48 @@ export function AdminPortal() {
             )}
 
             {tab === 'finance' && (
-              <Card className="p-5 space-y-3">
-                <h3 className="font-extrabold">Admin-Controlled Payout Queue</h3>
-                {data.payouts.length === 0 ? (
-                  <p className="text-xs text-slate-500">No payout requests submitted yet.</p>
-                ) : (
-                  data.payouts.map((p) => (
-                    <div key={p.id} className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-slate-200 dark:border-slate-800 p-3 text-xs">
-                      <div>
-                        <div className="font-bold">{p.partyName} ({p.partyType}) · {formatINR(p.amount)}</div>
-                        <div className="text-slate-500">{p.method} · {formatTimeAgo(p.requestedAt)} {p.referenceId ? `· Ref: ${p.referenceId}` : ''}</div>
-                      </div>
-                      <div className="flex items-center gap-2">
-                        <StatusBadge status={p.status} />
-                        {p.status !== 'completed' && (
-                          <>
-                            <Button size="sm" variant="emerald" onClick={() => setPayModal(p)}>Process</Button>
-                            <button
-                              type="button"
-                              onClick={() => handleAdminDelete(`/api/payouts/${encodeURIComponent(p.id)}`, `payout of ${formatINR(p.amount)}`)}
-                              className="p-1.5 rounded-lg text-slate-400 hover:text-rose-500 hover:bg-rose-50 dark:hover:bg-rose-500/10 cursor-pointer"
-                              aria-label="Delete payout"
-                              title="Delete payout"
-                            >
-                              <Trash2 className="h-3.5 w-3.5" />
-                            </button>
-                          </>
-                        )}
-                      </div>
-                    </div>
-                  ))
+              <div className="space-y-6">
+                {data.moneySplitConfig && (
+                  <MoneySplitConfigEditor
+                    config={data.moneySplitConfig}
+                    collegeId={filterCollegeId || data.colleges[0]?.id || 'parul-university'}
+                    isSuperAdmin={data.scope === 'super_admin'}
+                    onSaved={loadOverview}
+                  />
                 )}
-              </Card>
+                <Card className="p-5 space-y-3">
+                  <h3 className="font-extrabold">Admin-Controlled Payout Queue</h3>
+                  {data.payouts.length === 0 ? (
+                    <p className="text-xs text-slate-500">No payout requests submitted yet.</p>
+                  ) : (
+                    data.payouts.map((p) => (
+                      <div key={p.id} className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-slate-200 dark:border-slate-800 p-3 text-xs">
+                        <div>
+                          <div className="font-bold">{p.partyName} ({p.partyType}) · {formatINR(p.amount)}</div>
+                          <div className="text-slate-500">{p.method} · {formatTimeAgo(p.requestedAt)} {p.referenceId ? `· Ref: ${p.referenceId}` : ''}</div>
+                        </div>
+                        <div className="flex items-center gap-2">
+                          <StatusBadge status={p.status} />
+                          {p.status !== 'completed' && (
+                            <>
+                              <Button size="sm" variant="emerald" onClick={() => setPayModal(p)}>Process</Button>
+                              <button
+                                type="button"
+                                onClick={() => handleAdminDelete(`/api/payouts/${encodeURIComponent(p.id)}`, `payout of ${formatINR(p.amount)}`)}
+                                className="p-1.5 rounded-lg text-slate-400 hover:text-rose-500 hover:bg-rose-50 dark:hover:bg-rose-500/10 cursor-pointer"
+                                aria-label="Delete payout"
+                                title="Delete payout"
+                              >
+                                <Trash2 className="h-3.5 w-3.5" />
+                              </button>
+                            </>
+                          )}
+                        </div>
+                      </div>
+                    ))
+                  )}
+                </Card>
+              </div>
             )}
 
             {tab === 'audit' && (

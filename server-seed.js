@@ -1,11 +1,19 @@
+import { PARUL_CAMPUS_META, PARUL_LOCATIONS, PARUL_ZONES } from './parul-campus-data.js';
+import { DEFAULT_MONEY_SPLIT_CONFIG } from './money-split.js';
+
 export const SEED_COLLEGES = [
   {
     id: 'parul-university',
     name: 'Parul University',
     shortName: 'Parul Univ',
     slug: 'parul-university',
+    address: PARUL_CAMPUS_META.address,
     city: 'Vadodara',
     state: 'Gujarat',
+    pincode: '391760',
+    lat: PARUL_CAMPUS_META.lat,
+    lng: PARUL_CAMPUS_META.lng,
+    googleMapsUrl: PARUL_CAMPUS_META.googleMapsUrl,
     logoUrl: '',
     bannerUrl: '/images/hero-cafe.jpg',
     brandPrimary: '#FF5B22',
@@ -18,15 +26,16 @@ export const SEED_COLLEGES = [
     status: 'active',
     operatingHours: '7:00 AM – 11:30 PM',
     codEnabled: true,
-    deliveryFeeBase: 20,
+    deliveryFeeBase: 15,
     deliveryFeePerKm: 8,
-    serviceFeeFlat: 5,
-    commissionRatePct: 12,
+    deliveryFeeSlabs: DEFAULT_MONEY_SPLIT_CONFIG.deliveryFeeSlabs,
+    serviceFeeFlat: 0,
+    commissionRatePct: 8,
     subscriptionPlan: 'enterprise',
-    studentDiscountPct: 5,
-    facultyDiscountPct: 8,
-    facultyFreeDelivery: true,
-    deliveryZones: ['Main Food Court', 'Hostel Zone A', 'Hostel Zone B', 'Academic Block PIT', 'PIET Block', 'Library Plaza'],
+    studentDiscountPct: 0,
+    facultyDiscountPct: 0,
+    facultyFreeDelivery: false,
+    deliveryZones: PARUL_ZONES,
     adminEmails: ['arykothari@gmail.com'],
     isSeededDemoCatalog: true,
   },
@@ -95,12 +104,8 @@ export const SEED_COLLEGES = [
 ];
 
 export const SEED_LOCATIONS = [
-  // Parul University
-  { id: 'loc-pu-1', collegeId: 'parul-university', type: 'hostel', name: 'Tagore Bhavan (Boys)', blocks: ['Block A', 'Block B', 'Block C', 'Block D'], floors: ['Ground', '1st', '2nd', '3rd', '4th'], zone: 'Hostel Zone A', isActive: true },
-  { id: 'loc-pu-2', collegeId: 'parul-university', type: 'hostel', name: 'Teresa Bhavan (Girls)', blocks: ['Tower 1', 'Tower 2', 'Tower 3'], floors: ['Ground', '1st', '2nd', '3rd', '4th', '5th'], zone: 'Hostel Zone B', isActive: true },
-  { id: 'loc-pu-3', collegeId: 'parul-university', type: 'academic_building', name: 'PIT Academic Block', blocks: ['North Wing', 'South Wing'], floors: ['Ground', '1st', '2nd', '3rd'], zone: 'Academic Block PIT', isActive: true },
-  { id: 'loc-pu-4', collegeId: 'parul-university', type: 'academic_building', name: 'PIET Engineering Block', blocks: ['CSE Dept', 'ECE Dept', 'AI-ML Labs', 'Mechanical Wing'], floors: ['Ground', '1st', '2nd', '3rd'], zone: 'PIET Block', isActive: true },
-  { id: 'loc-pu-5', collegeId: 'parul-university', type: 'pickup_point', name: 'Central Library Plaza Gate', blocks: ['Front Steps'], floors: ['Ground'], zone: 'Library Plaza', isActive: true },
+  // Parul University (Limda, Waghodia, Vadodara 391760 — Gates, F1-F8, M1-M2, C2, A1-A26, H1-H34)
+  ...PARUL_LOCATIONS,
   // IIT Gandhinagar
   { id: 'loc-iit-1', collegeId: 'iit-gandhinagar', type: 'hostel', name: 'Aibaan Hostel', blocks: ['Wing A', 'Wing B'], floors: ['Ground', '1st', '2nd', '3rd'], zone: 'Aibaan Hostels', isActive: true },
   { id: 'loc-iit-2', collegeId: 'iit-gandhinagar', type: 'hostel', name: 'Beauvoir Hostel', blocks: ['Wing C', 'Wing D'], floors: ['Ground', '1st', '2nd', '3rd'], zone: 'Beauvoir Hostels', isActive: true },
@@ -114,12 +119,12 @@ export const SEED_LOCATIONS = [
 ];
 
 export const SEED_VENDORS = [
-  // Parul University
-  { id: 'v-pu-spice', collegeId: 'parul-university', ownerId: 'seed-vendor-pu-1', name: 'Saffron Campus Kitchen', ownerName: 'Rajesh Patel', category: 'restaurant', description: 'Slow-cooked dum biryanis, paneer bowls, thalis & fresh tandoori wraps.', imageUrl: '/images/biryani.jpg', zone: 'Main Food Court', shopAddress: 'Food Court Stall 04, Central Campus', operatingHours: '10:00 AM – 11:00 PM', isOpen: true, isFeatured: true, rating: 4.8, reviewCount: 412, avgPrepTimeMins: 16, minOrderAmount: 60, commissionRatePct: 12, verificationStatus: 'approved', isSeededDemoCatalog: true },
-  { id: 'v-pu-momo', collegeId: 'parul-university', ownerId: 'seed-vendor-pu-2', name: 'BiteBox Momos & Grill', ownerName: 'Neha Sharma', category: 'food_stall', description: 'Crispy momos, loaded peri-peri fries, grilled sandwiches & late-night Maggi.', imageUrl: '/images/snacks.jpg', zone: 'Hostel Zone A', shopAddress: 'Near Tagore Bhavan Lawns', operatingHours: '12:00 PM – 11:30 PM', isOpen: true, isFeatured: true, rating: 4.7, reviewCount: 328, avgPrepTimeMins: 12, minOrderAmount: 40, commissionRatePct: 12, verificationStatus: 'approved', isSeededDemoCatalog: true },
-  { id: 'v-pu-brew', collegeId: 'parul-university', ownerId: 'seed-vendor-pu-3', name: 'Bean & Chai Collective', ownerName: 'Kabir Mehta', category: 'beverages', description: 'Signature cold coffee, mango lassi, spiced masala chai & iced matcha.', imageUrl: '/images/beverages.jpg', zone: 'Academic Block PIT', shopAddress: 'PIT Atrium Kiosk 02', operatingHours: '7:30 AM – 9:30 PM', isOpen: true, isFeatured: false, rating: 4.9, reviewCount: 289, avgPrepTimeMins: 8, minOrderAmount: 30, commissionRatePct: 10, verificationStatus: 'approved', isSeededDemoCatalog: true },
-  { id: 'v-pu-mart', collegeId: 'parul-university', ownerId: 'seed-vendor-pu-4', name: 'HostelMart Essentials', ownerName: 'Dinesh Verma', category: 'grocery', description: 'Milk, fruits, snacks, oats, dark chocolate & urgent room essentials in 12 mins.', imageUrl: '/images/grocery.jpg', zone: 'Hostel Zone B', shopAddress: 'Teresa Bhavan Utility Wing', operatingHours: '7:00 AM – 11:00 PM', isOpen: true, isFeatured: false, rating: 4.6, reviewCount: 194, avgPrepTimeMins: 7, minOrderAmount: 50, commissionRatePct: 8, verificationStatus: 'approved', isSeededDemoCatalog: true },
-  { id: 'v-pu-stat', collegeId: 'parul-university', ownerId: 'seed-vendor-pu-5', name: 'CampusPrint & Stationery', ownerName: 'Anita Joshi', category: 'stationery', description: 'Lab manuals, spiral notebooks, gel pens, highlighters & exam calculators.', imageUrl: '/images/stationery.jpg', zone: 'Library Plaza', shopAddress: 'Academic Arcade Shop 11', operatingHours: '8:30 AM – 8:00 PM', isOpen: true, isFeatured: false, rating: 4.8, reviewCount: 156, avgPrepTimeMins: 6, minOrderAmount: 30, commissionRatePct: 8, verificationStatus: 'approved', isSeededDemoCatalog: true },
+  // Parul University (mapped to real Food Courts F1–F8 & Zones 1–5)
+  { id: 'v-pu-spice', collegeId: 'parul-university', ownerId: 'seed-vendor-pu-1', name: 'Saffron Campus Kitchen', ownerName: 'Rajesh Patel', category: 'restaurant', description: 'Slow-cooked dum biryanis, paneer bowls, thalis & fresh tandoori wraps.', imageUrl: '/images/biryani.jpg', zone: 'Zone 1: Central', foodCourt: 'F1', shopAddress: 'Food Court F1, Central West', operatingHours: '10:00 AM – 11:00 PM', isOpen: true, isFeatured: true, rating: 4.8, reviewCount: 412, avgPrepTimeMins: 16, minOrderAmount: 60, commissionRatePct: 8, verificationStatus: 'approved', isSeededDemoCatalog: true },
+  { id: 'v-pu-momo', collegeId: 'parul-university', ownerId: 'seed-vendor-pu-2', name: 'BiteBox Momos & Grill', ownerName: 'Neha Sharma', category: 'food_stall', description: 'Crispy momos, loaded peri-peri fries, grilled sandwiches & late-night Maggi.', imageUrl: '/images/snacks.jpg', zone: 'Zone 1: Central', foodCourt: 'F2', shopAddress: 'Food Court F2, Central', operatingHours: '12:00 PM – 11:30 PM', isOpen: true, isFeatured: true, rating: 4.7, reviewCount: 328, avgPrepTimeMins: 12, minOrderAmount: 40, commissionRatePct: 8, verificationStatus: 'approved', isSeededDemoCatalog: true },
+  { id: 'v-pu-brew', collegeId: 'parul-university', ownerId: 'seed-vendor-pu-3', name: 'Bean & Chai Collective', ownerName: 'Kabir Mehta', category: 'beverages', description: 'Signature cold coffee, mango lassi, spiced masala chai & iced matcha.', imageUrl: '/images/beverages.jpg', zone: 'Zone 1: Central', foodCourt: 'F3', shopAddress: 'Food Court F3, Central North', operatingHours: '7:30 AM – 9:30 PM', isOpen: true, isFeatured: false, rating: 4.9, reviewCount: 289, avgPrepTimeMins: 8, minOrderAmount: 30, commissionRatePct: 5, verificationStatus: 'approved', isSeededDemoCatalog: true },
+  { id: 'v-pu-mart', collegeId: 'parul-university', ownerId: 'seed-vendor-pu-4', name: 'HostelMart Essentials', ownerName: 'Dinesh Verma', category: 'grocery', description: 'Milk, fruits, snacks, oats, dark chocolate & urgent room essentials in 12 mins.', imageUrl: '/images/grocery.jpg', zone: 'Zone 4: South-East End', foodCourt: 'F8', shopAddress: 'Food Court F8, South-East End', operatingHours: '7:00 AM – 11:00 PM', isOpen: true, isFeatured: false, rating: 4.6, reviewCount: 194, avgPrepTimeMins: 7, minOrderAmount: 50, commissionRatePct: 8, verificationStatus: 'approved', isSeededDemoCatalog: true },
+  { id: 'v-pu-stat', collegeId: 'parul-university', ownerId: 'seed-vendor-pu-5', name: 'CampusPrint & Stationery', ownerName: 'Anita Joshi', category: 'stationery', description: 'Lab manuals, spiral notebooks, gel pens, highlighters & exam calculators.', imageUrl: '/images/stationery.jpg', zone: 'Zone 3: Middle', foodCourt: 'F7', shopAddress: 'Food Court F7, Watcher Park', operatingHours: '8:30 AM – 8:00 PM', isOpen: true, isFeatured: false, rating: 4.8, reviewCount: 156, avgPrepTimeMins: 6, minOrderAmount: 30, commissionRatePct: 8, verificationStatus: 'approved', isSeededDemoCatalog: true },
   // IIT Gandhinagar
   { id: 'v-iit-spice', collegeId: 'iit-gandhinagar', ownerId: 'seed-vendor-iit-1', name: 'Sabarmati Spice House', ownerName: 'Vikram Desai', category: 'restaurant', description: 'Comforting North & South Indian meals, paneer biryani & healthy protein bowls.', imageUrl: '/images/biryani.jpg', zone: 'Student Activity Center', shopAddress: 'SAC Ground Floor Unit 3', operatingHours: '11:00 AM – 1:30 AM', isOpen: true, isFeatured: true, rating: 4.8, reviewCount: 245, avgPrepTimeMins: 15, minOrderAmount: 60, commissionRatePct: 10, verificationStatus: 'approved', isSeededDemoCatalog: true },
   { id: 'v-iit-night', collegeId: 'iit-gandhinagar', ownerId: 'seed-vendor-iit-2', name: 'Midnight Canteen Express', ownerName: 'Arjun Nair', category: 'food_stall', description: 'Exam-week savior: cheese grilled sandwiches, momos, fries & iced coffee.', imageUrl: '/images/snacks.jpg', zone: 'Aibaan Hostels', shopAddress: 'Hostel Promenade Stall 1', operatingHours: '5:00 PM – 2:00 AM', isOpen: true, isFeatured: true, rating: 4.9, reviewCount: 380, avgPrepTimeMins: 11, minOrderAmount: 40, commissionRatePct: 10, verificationStatus: 'approved', isSeededDemoCatalog: true },
@@ -168,9 +173,10 @@ export const SEED_COUPONS = [
 
 export const SEED_PLATFORM_CONFIG = {
   id: 'global',
-  defaultCommissionPct: 12,
-  defaultDeliveryFeeBase: 20,
-  defaultServiceFee: 5,
+  defaultCommissionPct: 8,
+  defaultDeliveryFeeBase: 15,
+  defaultServiceFee: 0,
+  moneySplitConfig: DEFAULT_MONEY_SPLIT_CONFIG,
   paymentGatewayMode: 'sandbox',
   paymentGatewayNote: 'UPI & Online Gateway run in test sandbox until live merchant credentials (RAZORPAY_KEY_ID / RAZORPAY_KEY_SECRET) are configured.',
   pushNotificationsConfigured: false,

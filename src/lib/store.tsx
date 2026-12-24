@@ -188,15 +188,25 @@ export function CampusKartProvider({ children }: { children: React.ReactNode }) 
       setProducts(data.products || []);
       setCoupons(data.coupons || []);
       localStorage.setItem(COLLEGE_KEY, collegeId);
-      // Set default campus address if none picked for this college
+      // Set default campus delivery point (excluding gates, messes M1/M2, and food courts F1-F8)
       setSelectedAddress((prev) => {
         if (prev && data.locations.some((l) => l.name === prev.buildingName)) return prev;
-        const first = data.locations[0];
+        const first =
+          data.locations.find((l) => l.type === 'hostel' || l.type === 'academic_building' || l.type === 'admission_cell') ||
+          data.locations.find((l) => !l.isGate && !l.isMess && !l.isFoodCourt);
         if (!first) return null;
+        const locationType: DeliveryAddress['locationType'] =
+          first.type === 'hostel'
+            ? 'hostel'
+            : first.type === 'admission_cell'
+            ? 'admission_cell'
+            : first.type === 'pickup_point'
+            ? 'pickup_point'
+            : 'academic_building';
         return {
           id: first.id,
-          label: first.type === 'hostel' ? 'Hostel' : 'Campus',
-          locationType: first.type === 'department' ? 'academic_building' : first.type,
+          label: first.type === 'hostel' ? 'Hostel' : first.type === 'admission_cell' ? 'Admission Cell' : 'Campus',
+          locationType,
           buildingName: first.name,
           block: first.blocks?.[0] || '',
           floor: first.floors?.[0] || '',

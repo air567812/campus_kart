@@ -56,18 +56,61 @@ export interface College {
 export interface CampusLocation {
   id: string;
   collegeId: string;
-  type: 'hostel' | 'academic_building' | 'department' | 'pickup_point';
+  code?: string;
+  type: 'hostel' | 'academic_building' | 'department' | 'pickup_point' | 'admission_cell' | 'gate' | 'mess';
   name: string;
+  shortLabel?: string;
   blocks: string[];
   floors: string[];
   zone: string;
   isActive: boolean;
+  isFoodCourt?: boolean;
+  isMess?: boolean;
+  isGate?: boolean;
+  crossesRoad?: boolean;
+  nearestFoodCourt?: string;
+  nearestDistanceM?: number | null;
+  secondFoodCourt?: string;
+  secondDistanceM?: number | null;
+  secondCrossesRoad?: boolean;
+  foodCourtDistancesM?: Record<string, number>;
+  isEstimated?: boolean;
+  lat?: number | null;
+  lng?: number | null;
+  notes?: string;
+}
+
+export interface MoneySplitConfig {
+  collegeFixedCutINR: number;
+  platformSlabs: { maxAmount: number | null; pct: number }[];
+  vendorRewardEveryN: number;
+  vendorRewardAmountINR: number;
+  deliveryFeeSlabs: { maxMeters: number | null; fee: number }[];
+  walkingDistanceFactor: number;
+}
+
+export interface OrderMoneySplit {
+  status: string;
+  istDay: string;
+  foodAmount: number;
+  distanceMeters: number;
+  deliveryFee: number;
+  riderPayout: number;
+  collegeCut: number;
+  platformPct: number;
+  platformCutGross: number;
+  vendorDailyDeliveredCount: number;
+  vendorRewardApplied: boolean;
+  vendorReward: number;
+  platformNet: number;
+  vendorPayout: number;
+  countsTowardDailyReward: boolean;
 }
 
 export interface DeliveryAddress {
   id: string;
   label: string;
-  locationType: 'hostel' | 'academic_building' | 'pickup_point';
+  locationType: 'hostel' | 'academic_building' | 'pickup_point' | 'admission_cell';
   buildingName: string;
   block?: string;
   roomOrDept?: string;
@@ -220,6 +263,7 @@ export interface RiderProfile {
   lastHeartbeatAt?: string;
   autoTimeoutMinutes: number;
   currentZone: string;
+  homeZone?: string;
   activeOrderCount: number;
   maxCapacity: number;
   completedDeliveries: number;
@@ -262,6 +306,12 @@ export interface Order {
   vendorOwnerId: string;
   vendorName: string;
   vendorZone: string;
+  pickupFoodCourt?: string;
+  distanceMeters?: number;
+  crossesRoad?: boolean;
+  moneySplit?: OrderMoneySplit;
+  collegeCutAmount?: number;
+  vendorRewardAmount?: number;
   riderId?: string;
   riderName?: string;
   riderPhoneMasked?: string;
