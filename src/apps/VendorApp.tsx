@@ -88,12 +88,17 @@ export function VendorApp() {
   const [rejectOrder, setRejectOrder] = useState<Order | null>(null);
   const [rejectReason, setRejectReason] = useState('Temporarily out of stock');
 
+  const selectedVendorIdRef = React.useRef(selectedVendorId);
+  selectedVendorIdRef.current = selectedVendorId;
+  const inFlightRef = React.useRef(false);
+
   const loadDashboard = useCallback(
-    async (vendorIdOverride?: string) => {
-      if (!authUser) return;
-      setLoading(true);
+    async (vendorIdOverride?: string, silent = false) => {
+      if (!authUser || (inFlightRef.current && !vendorIdOverride)) return;
+      inFlightRef.current = true;
+      if (!silent) setLoading(true);
       try {
-        const targetId = vendorIdOverride ?? selectedVendorId;
+        const targetId = vendorIdOverride ?? selectedVendorIdRef.current;
         const qs = targetId ? `?vendorId=${encodeURIComponent(targetId)}` : '';
         const data = await apiRequest<{
           vendor: Vendor | null;
@@ -105,7 +110,8 @@ export function VendorApp() {
         }>(`/api/vendor/dashboard${qs}`);
         setVendors(data.vendors || []);
         setVendor(data.vendor);
-        if (data.vendor?.id && data.vendor.id !== selectedVendorId) {
+        if (data.vendor?.id && data.vendor.id !== selectedVendorIdRef.current) {
+          selectedVendorIdRef.current = data.vendor.id;
           setSelectedVendorId(data.vendor.id);
         }
         setProducts(data.products || []);
@@ -113,19 +119,27 @@ export function VendorApp() {
         setPayouts(data.payouts || []);
         setAnalytics(data.analytics);
       } catch (err: any) {
-        toast('Could not load vendor dashboard', 'error', err?.message);
+        if (!silent) toast('Could not load vendor dashboard', 'error', err?.message);
       } finally {
-        setLoading(false);
+        inFlightRef.current = false;
+        if (!silent) setLoading(false);
       }
     },
-    [authUser, selectedVendorId, toast]
+    [authUser, toast]
   );
 
   useEffect(() => {
     loadDashboard();
     if (!authUser) return;
-    const t = setInterval(() => loadDashboard(), 15_000);
-    return () => clearInterval(t);
+    const tick = () => {
+      if (!document.hidden) loadDashboard(undefined, true);
+    };
+    const t = setInterval(tick, 20_000);
+    document.addEventListener('visibilitychange', tick);
+    return () => {
+      clearInterval(t);
+      document.removeEventListener('visibilitychange', tick);
+    };
   }, [authUser, loadDashboard]);
 
   const handleRegisterVendor = async (e: React.FormEvent) => {

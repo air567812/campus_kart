@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useState } from 'react';
+import React, { useCallback, useEffect, useRef, useState } from 'react';
 import {
   Bike,
   Power,
@@ -39,10 +39,12 @@ export function RiderApp() {
   const [payoutModal, setPayoutModal] = useState(false);
   const [sosNote, setSosNote] = useState('');
   const [sosSending, setSosSending] = useState(false);
+  const inFlightRef = useRef(false);
 
-  const loadDashboard = useCallback(async () => {
-    if (!authUser) return;
-    setLoading(true);
+  const loadDashboard = useCallback(async (opts?: { silent?: boolean }) => {
+    if (!authUser || inFlightRef.current) return;
+    inFlightRef.current = true;
+    if (!opts?.silent) setLoading(true);
     try {
       const data = await apiRequest<{
         rider: RiderProfile | null;
@@ -57,17 +59,25 @@ export function RiderApp() {
       setCompletedOrders(data.completedOrders || []);
       setPayouts(data.payouts || []);
     } catch (err: any) {
-      toast('Could not refresh rider feed', 'error', err?.message);
+      if (!opts?.silent) toast('Could not refresh rider feed', 'error', err?.message);
     } finally {
-      setLoading(false);
+      inFlightRef.current = false;
+      if (!opts?.silent) setLoading(false);
     }
   }, [authUser, toast]);
 
   useEffect(() => {
     loadDashboard();
     if (!authUser) return;
-    const t = setInterval(loadDashboard, 12_000);
-    return () => clearInterval(t);
+    const tick = () => {
+      if (!document.hidden) loadDashboard({ silent: true });
+    };
+    const t = setInterval(tick, 20_000);
+    document.addEventListener('visibilitychange', tick);
+    return () => {
+      clearInterval(t);
+      document.removeEventListener('visibilitychange', tick);
+    };
   }, [authUser, loadDashboard]);
 
   const toggleAvailability = async (patch: Partial<RiderProfile>) => {
@@ -174,7 +184,7 @@ export function RiderApp() {
           <div className="flex items-center gap-2">
             <ThemeToggle />
             {authUser && (
-              <Button size="sm" variant="outline" onClick={loadDashboard} disabled={loading}>
+              <Button size="sm" variant="outline" onClick={() => loadDashboard()} disabled={loading}>
                 <RefreshCw className={`h-3.5 w-3.5 ${loading ? 'animate-spin' : ''}`} />
               </Button>
             )}

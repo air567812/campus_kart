@@ -56,6 +56,59 @@ const app = express();
 const PORT = Number(process.env.PORT || 8080);
 const HOST = process.env.K_SERVICE ? '0.0.0.0' : '127.0.0.1';
 
+// Wrap Express 4 route methods so async rejections never crash the Node process
+for (const method of ['get', 'post', 'put', 'delete', 'patch']) {
+  const orig = app[method].bind(app);
+  app[method] = (pathArg, ...handlers) => {
+    // Express uses app.get('setting') with 1 arg — leave untouched
+    if (handlers.length === 0) return orig(pathArg);
+    const wrapped = handlers.map((fn) =>
+      typeof fn === 'function' && fn.length < 4
+        ? (req, res, next) => {
+            try {
+              const out = fn(req, res, next);
+              if (out && typeof out.catch === 'function') out.catch(next);
+            } catch (err) {
+              next(err);
+            }
+          }
+        : fn
+    );
+    return orig(pathArg, ...wrapped);
+  };
+}
+
+// Fast in-memory TTL cache (invalidated immediately on catalog/config mutations)
+const ttlCache = new Map(); // key -> { value, expiresAt }
+function cacheGet(key) {
+  const entry = ttlCache.get(key);
+  if (!entry) return undefined;
+  if (Date.now() > entry.expiresAt) {
+    ttlCache.delete(key);
+    return undefined;
+  }
+  return entry.value;
+}
+function cacheSet(key, value, ttlMs = 30_000) {
+  if (ttlCache.size > 200) {
+    const oldest = ttlCache.keys().next().value;
+    if (oldest) ttlCache.delete(oldest);
+  }
+  ttlCache.set(key, { value, expiresAt: Date.now() + ttlMs });
+  return value;
+}
+function cacheDelPrefix(prefix) {
+  for (const key of ttlCache.keys()) {
+    if (key.startsWith(prefix)) ttlCache.delete(key);
+  }
+}
+function invalidateCatalogCache() {
+  cacheDelPrefix('bootstrap:');
+  cacheDelPrefix('colleges:');
+  cacheDelPrefix('locations:');
+  cacheDelPrefix('platformConfig');
+}
+
 app.set('trust proxy', 1);
 app.use(compression());
 app.use(
@@ -100,6 +153,19 @@ function rateLimit(maxReqs = 120, windowMs = 60_000) {
   };
 }
 app.use('/api', rateLimit(200, 60_000));
+
+// Automatically invalidate cached catalog/config after successful admin/vendor mutations
+app.use(['/api/admin', '/api/vendor', '/api/vendors'], (req, res, next) => {
+  if (req.method !== 'GET' && req.method !== 'HEAD' && req.method !== 'OPTIONS') {
+    const skip = req.path.includes('/orders/') || req.path.includes('/menu-from-image') || req.path.includes('/tickets/');
+    if (!skip) {
+      res.on('finish', () => {
+        if (res.statusCode < 400) invalidateCatalogCache();
+      });
+    }
+  }
+  next();
+});
 
 // Real-time SSE hub (supplementing Firestore onSnapshot)
 const sseClients = new Map(); // uid -> Set<res>
@@ -196,7 +262,9 @@ async function recordLedger({ collegeId, orderId, partyId, partyType, entryType,
 
 // Seed initial catalog once
 let seedPromise = null;
+let seedDone = false;
 async function ensureSeeded() {
+  if (seedDone) return;
   if (seedPromise) return seedPromise;
   seedPromise = (async () => {
     const snap = await db.collection('colleges').limit(1).get();
@@ -271,11 +339,12 @@ async function ensureSeeded() {
       'v-pu-mart': { foodCourt: 'F8', zone: 'Zone 4: South-East End' },
       'v-pu-stat': { foodCourt: 'F7', zone: 'Zone 3: Middle' },
     };
+    const vSnaps = await db.getAll(...Object.keys(vendorFcMap).map((vid) => db.collection('vendors').doc(vid)));
     const vBatch = db.batch();
     let vUpdates = 0;
-    for (const [vid, meta] of Object.entries(vendorFcMap)) {
-      const vs = await db.collection('vendors').doc(vid).get();
-      if (vs.exists && !vs.data().foodCourt) {
+    for (const vs of vSnaps) {
+      const meta = vendorFcMap[vs.id];
+      if (vs.exists && meta && !vs.data().foodCourt) {
         vBatch.update(vs.ref, meta);
         vUpdates += 1;
       }
@@ -288,6 +357,7 @@ async function ensureSeeded() {
     if (!cfgSnap.exists || !cfgSnap.data().moneySplitConfig) {
       await cfgRef.set({ moneySplitConfig: DEFAULT_MONEY_SPLIT_CONFIG }, { merge: true });
     }
+    seedDone = true;
   })().catch((err) => {
     seedPromise = null;
     console.error('Seed error:', err);
@@ -295,11 +365,28 @@ async function ensureSeeded() {
   return seedPromise;
 }
 
+async function getPlatformConfigCached() {
+  const cached = cacheGet('platformConfig');
+  if (cached) return cached;
+  const snap = await db.collection('platformConfig').doc('global').get();
+  const data = snap.exists ? snap.data() : SEED_PLATFORM_CONFIG;
+  return cacheSet('platformConfig', data, 60_000);
+}
+
+async function getCollegeLocationsCached(collegeId) {
+  const key = `locations:${collegeId}`;
+  const cached = cacheGet(key);
+  if (cached) return cached;
+  const locSnap = await db.collection('campusLocations').where('collegeId', '==', collegeId).get();
+  const locs = locSnap.docs.map((d) => d.data());
+  return cacheSet(key, locs, 60_000);
+}
+
 async function getMoneySplitConfig() {
   try {
-    const snap = await db.collection('platformConfig').doc('global').get();
-    if (snap.exists && snap.data().moneySplitConfig) {
-      return normalizeMoneySplitConfig(snap.data().moneySplitConfig);
+    const cfg = await getPlatformConfigCached();
+    if (cfg?.moneySplitConfig) {
+      return normalizeMoneySplitConfig(cfg.moneySplitConfig);
     }
   } catch {
     // fallback to defaults
@@ -410,8 +497,7 @@ async function resolveDeliveryDistance({ collegeId, vendor, deliveryAddress, con
   let dropLoc = null;
   let pickupLoc = null;
 
-  const locSnap = await db.collection('campusLocations').where('collegeId', '==', collegeId).get();
-  const locs = locSnap.docs.map((d) => d.data());
+  const locs = await getCollegeLocationsCached(collegeId);
   if (dropId) dropLoc = locs.find((l) => l.id === dropId) || null;
   if (!dropLoc && dropName) {
     dropLoc =
@@ -459,14 +545,34 @@ async function buildOrderQuote({ college, profile, vendor, rawItems, couponCode,
     throw new Error('Cart is empty.');
   }
   const role = profile?.role === 'faculty' ? 'faculty' : 'student';
+  const cleanItems = rawItems.slice(0, 40);
+  const cleanCoupon = safeStr(couponCode, 40).toUpperCase();
+  const productIds = [...new Set(cleanItems.map((raw) => safeStr(raw.productId, 64)).filter(Boolean))];
+  if (productIds.length === 0) throw new Error('Cart is empty.');
+
+  const [productSnaps, couponSnap, config] = await Promise.all([
+    db.getAll(...productIds.map((pid) => db.collection('products').doc(pid))),
+    cleanCoupon
+      ? db
+          .collection('coupons')
+          .where('collegeId', '==', college.id)
+          .where('code', '==', cleanCoupon)
+          .where('isActive', '==', true)
+          .limit(1)
+          .get()
+      : Promise.resolve(null),
+    getMoneySplitConfig(),
+  ]);
+  const productMap = new Map(productSnaps.filter((s) => s.exists).map((s) => [s.id, s.data()]));
+
   const items = [];
   let subtotal = 0;
 
-  for (const raw of rawItems.slice(0, 40)) {
+  for (const raw of cleanItems) {
     const qty = Math.floor(safeNum(raw.qty, 1, 25, 1));
-    const pSnap = await db.collection('products').doc(safeStr(raw.productId, 64)).get();
-    if (!pSnap.exists) throw new Error(`Product ${raw.productId} not found.`);
-    const product = pSnap.data();
+    const pid = safeStr(raw.productId, 64);
+    const product = productMap.get(pid);
+    if (!product) throw new Error(`Product ${raw.productId} not found.`);
     if (product.collegeId !== college.id || product.vendorId !== vendor.id) {
       throw new Error('All items must belong to the same vendor and college.');
     }
@@ -510,19 +616,11 @@ async function buildOrderQuote({ college, profile, vendor, rawItems, couponCode,
 
   let discountAmount = 0;
   let appliedCoupon = '';
-  const cleanCoupon = safeStr(couponCode, 40).toUpperCase();
   if (cleanCoupon) {
-    const cSnap = await db
-      .collection('coupons')
-      .where('collegeId', '==', college.id)
-      .where('code', '==', cleanCoupon)
-      .where('isActive', '==', true)
-      .limit(1)
-      .get();
-    if (cSnap.empty) {
+    if (!couponSnap || couponSnap.empty) {
       throw new Error(`Coupon "${cleanCoupon}" is invalid or expired for ${college.shortName}.`);
     }
-    const cpn = cSnap.docs[0].data();
+    const cpn = couponSnap.docs[0].data();
     if (cpn.audience !== 'all' && cpn.audience !== role) {
       throw new Error(`Coupon "${cleanCoupon}" is only valid for ${cpn.audience} accounts.`);
     }
@@ -545,7 +643,6 @@ async function buildOrderQuote({ college, profile, vendor, rawItems, couponCode,
     }
   }
 
-  const config = await getMoneySplitConfig();
   const effectiveConfig = college.deliveryFeeSlabs
     ? { ...config, deliveryFeeSlabs: college.deliveryFeeSlabs }
     : config;
@@ -598,18 +695,19 @@ async function buildOrderQuote({ college, profile, vendor, rawItems, couponCode,
 
 // Intelligent Zone-First Rider Dispatch Engine
 async function runDispatchEngine(order) {
-  const ridersSnap = await db
-    .collection('riders')
-    .where('collegeId', '==', order.collegeId)
-    .where('verificationStatus', '==', 'verified')
-    .where('isOnline', '==', true)
-    .get();
-
-  const existingReqs = await db
-    .collection('dispatchRequests')
-    .where('orderId', '==', order.id)
-    .where('status', '==', 'pending')
-    .get();
+  const [ridersSnap, existingReqs] = await Promise.all([
+    db
+      .collection('riders')
+      .where('collegeId', '==', order.collegeId)
+      .where('verificationStatus', '==', 'verified')
+      .where('isOnline', '==', true)
+      .get(),
+    db
+      .collection('dispatchRequests')
+      .where('orderId', '==', order.id)
+      .where('status', '==', 'pending')
+      .get(),
+  ]);
   const alreadyNotified = new Set(existingReqs.docs.map((d) => d.data().riderId));
 
   const pickupZone = order.vendorZone || 'Zone 1: Central';
@@ -663,49 +761,53 @@ async function runDispatchEngine(order) {
 
   const topCandidates = eligible.slice(0, 5);
   const expiresAt = new Date(now + 120_000).toISOString();
-  const notifiedIds = [];
+  const notifiedIds = topCandidates.map((c) => c.rider.id);
 
-  for (const c of topCandidates) {
-    const reqId = genId('dsp');
-    const batchBonus = Number(c.rider.activeOrderCount || 0) > 0 ? 10 : 0;
-    const payload = {
-      id: reqId,
-      collegeId: order.collegeId,
-      orderId: order.id,
-      orderNumber: order.orderNumber,
-      riderId: c.rider.id,
-      vendorId: order.vendorId,
-      vendorName: order.vendorName,
-      vendorZone: pickupZone,
-      pickupFoodCourt: order.pickupFoodCourt || '',
-      crossesRoad: Boolean(order.crossesRoad),
-      dispatchTier: c.tier,
-      dropSummary: `${order.deliveryAddress?.buildingName || 'Campus'}${order.deliveryAddress?.block ? ', ' + order.deliveryAddress.block : ''}`,
-      estimatedDistanceKm: c.distanceKm,
-      distanceMeters: Number(order.distanceMeters || 250),
-      payoutAmount: Number(order.riderFeeAmount || 15) + batchBonus,
-      score: c.score,
-      status: 'pending',
-      expiresAt,
-      createdAt: nowIso(),
-    };
-    await db.collection('dispatchRequests').doc(reqId).set(payload);
-    notifiedIds.push(c.rider.id);
-    await notifyUser({
-      collegeId: order.collegeId,
-      recipientId: c.rider.id,
-      role: 'delivery_partner',
-      orderId: order.id,
-      title: `New Delivery · ₹${payload.payoutAmount}${order.crossesRoad ? ' (Road Crossing)' : ''}`,
-      body: `${order.vendorName}${order.pickupFoodCourt ? ` (${order.pickupFoodCourt})` : ''} → ${payload.dropSummary} (${payload.distanceMeters} m)`,
-      type: 'dispatch',
+  if (topCandidates.length > 0) {
+    await Promise.all(
+      topCandidates.map(async (c) => {
+        const reqId = genId('dsp');
+        const batchBonus = Number(c.rider.activeOrderCount || 0) > 0 ? 10 : 0;
+        const payload = {
+          id: reqId,
+          collegeId: order.collegeId,
+          orderId: order.id,
+          orderNumber: order.orderNumber,
+          riderId: c.rider.id,
+          vendorId: order.vendorId,
+          vendorName: order.vendorName,
+          vendorZone: pickupZone,
+          pickupFoodCourt: order.pickupFoodCourt || '',
+          crossesRoad: Boolean(order.crossesRoad),
+          dispatchTier: c.tier,
+          dropSummary: `${order.deliveryAddress?.buildingName || 'Campus'}${order.deliveryAddress?.block ? ', ' + order.deliveryAddress.block : ''}`,
+          estimatedDistanceKm: c.distanceKm,
+          distanceMeters: Number(order.distanceMeters || 250),
+          payoutAmount: Number(order.riderFeeAmount || 15) + batchBonus,
+          score: c.score,
+          status: 'pending',
+          expiresAt,
+          createdAt: nowIso(),
+        };
+        await Promise.all([
+          db.collection('dispatchRequests').doc(reqId).set(payload),
+          notifyUser({
+            collegeId: order.collegeId,
+            recipientId: c.rider.id,
+            role: 'delivery_partner',
+            orderId: order.id,
+            title: `New Delivery · ₹${payload.payoutAmount}${order.crossesRoad ? ' (Road Crossing)' : ''}`,
+            body: `${order.vendorName}${order.pickupFoodCourt ? ` (${order.pickupFoodCourt})` : ''} → ${payload.dropSummary} (${payload.distanceMeters} m)`,
+            type: 'dispatch',
+          }),
+        ]);
+      })
+    );
+    await db.collection('orders').doc(order.id).update({
+      dispatchCandidates: FieldValue.arrayUnion(...notifiedIds),
+      updatedAt: nowIso(),
     });
   }
-
-  await db.collection('orders').doc(order.id).update({
-    dispatchCandidates: FieldValue.arrayUnion(...notifiedIds),
-    updatedAt: nowIso(),
-  });
   return {
     notifiedCount: notifiedIds.length,
     riderIds: notifiedIds,
@@ -731,19 +833,22 @@ app.get('/api/health', async (_req, res) => {
 
 app.get('/api/platform-config', async (_req, res) => {
   await ensureSeeded();
-  const snap = await db.collection('platformConfig').doc('global').get();
-  res.json(snap.exists ? snap.data() : SEED_PLATFORM_CONFIG);
+  const cfg = await getPlatformConfigCached();
+  res.setHeader('Cache-Control', 'public, max-age=15, stale-while-revalidate=45');
+  res.json(cfg);
 });
 
 app.get('/api/colleges', async (req, res) => {
   await ensureSeeded();
   const q = safeStr(req.query.q, 80).toLowerCase();
   const includeAll = req.query.all === 'true';
-  const snap = await db.collection('colleges').get();
-  let colleges = snap.docs.map((d) => d.data());
-  if (!includeAll) {
-    colleges = colleges.filter((c) => c.status === 'active');
+  let allColleges = cacheGet('colleges:all');
+  if (!allColleges) {
+    const snap = await db.collection('colleges').get();
+    allColleges = snap.docs.map((d) => d.data());
+    cacheSet('colleges:all', allColleges, 60_000);
   }
+  let colleges = includeAll ? allColleges : allColleges.filter((c) => c.status === 'active');
   if (q) {
     colleges = colleges.filter(
       (c) =>
@@ -753,30 +858,37 @@ app.get('/api/colleges', async (req, res) => {
         (c.emailDomains || []).some((dom) => dom.toLowerCase().includes(q))
     );
   }
+  res.setHeader('Cache-Control', 'public, max-age=15, stale-while-revalidate=45');
   res.json({ colleges });
 });
 
 app.get('/api/colleges/:id/bootstrap', async (req, res) => {
   await ensureSeeded();
   const collegeId = safeStr(req.params.id, 64);
-  const cSnap = await db.collection('colleges').doc(collegeId).get();
-  if (!cSnap.exists) return res.status(404).json({ error: 'College not found.' });
-  const college = cSnap.data();
-
-  const [locSnap, vendSnap, prodSnap, cpnSnap] = await Promise.all([
-    db.collection('campusLocations').where('collegeId', '==', collegeId).get(),
+  const cacheKey = `bootstrap:${collegeId}`;
+  const cached = cacheGet(cacheKey);
+  if (cached) {
+    res.setHeader('Cache-Control', 'public, max-age=10, stale-while-revalidate=30');
+    return res.json(cached);
+  }
+  const [cSnap, locs, vendSnap, prodSnap, cpnSnap] = await Promise.all([
+    db.collection('colleges').doc(collegeId).get(),
+    getCollegeLocationsCached(collegeId),
     db.collection('vendors').where('collegeId', '==', collegeId).where('verificationStatus', '==', 'approved').get(),
     db.collection('products').where('collegeId', '==', collegeId).get(),
     db.collection('coupons').where('collegeId', '==', collegeId).where('isActive', '==', true).get(),
   ]);
-
-  res.json({
-    college,
-    locations: locSnap.docs.map((d) => d.data()).filter((l) => l.isActive !== false),
+  if (!cSnap.exists) return res.status(404).json({ error: 'College not found.' });
+  const payload = {
+    college: cSnap.data(),
+    locations: locs.filter((l) => l.isActive !== false),
     vendors: vendSnap.docs.map((d) => d.data()),
     products: prodSnap.docs.map((d) => d.data()),
     coupons: cpnSnap.docs.map((d) => d.data()),
-  });
+  };
+  cacheSet(cacheKey, payload, 30_000);
+  res.setHeader('Cache-Control', 'public, max-age=10, stale-while-revalidate=30');
+  res.json(payload);
 });
 
 // ==========================================
@@ -1952,12 +2064,18 @@ app.get('/api/vendor/dashboard', requireAuth, async (req, res) => {
   const rawOrders = ordSnap.docs
     .map((d) => sanitizeOrderForCaller(d.data(), req.profile))
     .sort((a, b) => (b.createdAt || '').localeCompare(a.createdAt || ''));
-  const orders = await Promise.all(
-    rawOrders.map(async (o) => {
-      if (['delivered', 'cancelled', 'rejected'].includes(o.status)) return o;
-      const sec = await db.collection('orderSecrets').doc(o.id).get();
-      return sec.exists ? { ...o, pickupOtpForVendor: sec.data().pickupOtp } : o;
-    })
+  const activeOrderIds = rawOrders
+    .filter((o) => !['delivered', 'cancelled', 'rejected'].includes(o.status))
+    .map((o) => o.id);
+  const secretMap = new Map();
+  if (activeOrderIds.length > 0) {
+    const secretSnaps = await db.getAll(...activeOrderIds.map((oid) => db.collection('orderSecrets').doc(oid)));
+    for (const sec of secretSnaps) {
+      if (sec.exists) secretMap.set(sec.id, sec.data().pickupOtp);
+    }
+  }
+  const orders = rawOrders.map((o) =>
+    secretMap.has(o.id) ? { ...o, pickupOtpForVendor: secretMap.get(o.id) } : o
   );
 
   const todayStr = new Date().toISOString().slice(0, 10);
@@ -2319,15 +2437,17 @@ app.post('/api/vendor/orders/:id/action', requireAuth, async (req, res) => {
       statusHistory: FieldValue.arrayUnion({ status: 'accepted', at: ts, byRole: 'vendor', note: 'Accepted by vendor' }),
       updatedAt: ts,
     });
-    const dispatchResult = await runDispatchEngine({ ...order, status: 'accepted' });
-    await notifyUser({
-      collegeId: order.collegeId,
-      recipientId: order.customerId,
-      role: order.customerRole,
-      orderId: id,
-      title: `${order.vendorName} Accepted Your Order`,
-      body: `Order ${order.orderNumber} is confirmed. Looking for a nearby campus delivery partner.`,
-    });
+    const [dispatchResult] = await Promise.all([
+      runDispatchEngine({ ...order, status: 'accepted' }),
+      notifyUser({
+        collegeId: order.collegeId,
+        recipientId: order.customerId,
+        role: order.customerRole,
+        orderId: id,
+        title: `${order.vendorName} Accepted Your Order`,
+        body: `Order ${order.orderNumber} is confirmed. Looking for a nearby campus delivery partner.`,
+      }),
+    ]);
     return res.json({ ok: true, status: 'accepted', dispatch: dispatchResult });
   }
 
@@ -3896,8 +4016,16 @@ if (fs.existsSync(distDir)) {
 
 // Global error handler
 app.use((err, _req, res, _next) => {
-  console.error('Unhandled API error:', err);
-  res.status(500).json({ error: 'Internal server error.' });
+  console.error('Unhandled API error:', err?.stack || err?.message || err);
+  if (res.headersSent) return;
+  res.status(err?.status || 500).json({ error: err?.publicMessage || 'Internal server error. Please try again.' });
+});
+
+process.on('unhandledRejection', (reason) => {
+  console.error('Unhandled promise rejection:', reason);
+});
+process.on('uncaughtException', (err) => {
+  console.error('Uncaught exception:', err);
 });
 
 app.listen(PORT, HOST, () => {
