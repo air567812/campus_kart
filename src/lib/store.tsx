@@ -229,7 +229,10 @@ export function CampusKartProvider({ children }: { children: React.ReactNode }) 
         const list = res.colleges || [];
         setColleges(list);
         const saved = localStorage.getItem(COLLEGE_KEY);
-        const initial = list.find((c) => c.id === saved) || list[0];
+        const initial =
+          list.find((c) => c.id === saved) ||
+          list.find((c) => c.id === 'parul-university') ||
+          list[0];
         if (initial) {
           await loadCollegeBootstrap(initial.id);
         } else {

@@ -136,14 +136,18 @@ export function ContactOtpGate({ appName, role, subtitle, children }: ContactOtp
           >
             Sign In / Create Account
           </button>
-          <button
-            type="button"
-            onClick={() => navigate('/')}
-            className="mt-3 w-full inline-flex items-center justify-center gap-2 rounded-2xl border border-slate-200 dark:border-slate-700 py-2.5 text-sm font-semibold text-slate-600 dark:text-slate-300 hover:bg-slate-50 dark:hover:bg-slate-800 transition cursor-pointer"
-          >
-            <ArrowLeft className="w-4 h-4" />
-            Back to CampusKart Hub
-          </button>
+          {!window.location.pathname.startsWith('/vendor') &&
+            !window.location.pathname.startsWith('/rider') &&
+            !window.location.pathname.startsWith('/admin') && (
+              <button
+                type="button"
+                onClick={() => navigate('/')}
+                className="mt-3 w-full inline-flex items-center justify-center gap-2 rounded-2xl border border-slate-200 dark:border-slate-700 py-2.5 text-sm font-semibold text-slate-600 dark:text-slate-300 hover:bg-slate-50 dark:hover:bg-slate-800 transition cursor-pointer"
+              >
+                <ArrowLeft className="w-4 h-4" />
+                Back to CampusKart Hub
+              </button>
+            )}
         </div>
       </div>
     );
@@ -621,14 +625,20 @@ export function ContactOtpGate({ appName, role, subtitle, children }: ContactOtp
         </div>
 
         <div className="mt-6 pt-4 border-t border-slate-200 dark:border-slate-800 flex flex-wrap items-center justify-between gap-3">
-          <button
-            type="button"
-            onClick={() => navigate('/')}
-            className="inline-flex items-center gap-1.5 text-xs font-semibold text-slate-600 hover:text-slate-900 dark:text-slate-400 dark:hover:text-white cursor-pointer"
-          >
-            <ArrowLeft className="w-3.5 h-3.5" />
-            Back to Hub
-          </button>
+          {!window.location.pathname.startsWith('/vendor') &&
+          !window.location.pathname.startsWith('/rider') &&
+          !window.location.pathname.startsWith('/admin') ? (
+            <button
+              type="button"
+              onClick={() => navigate('/')}
+              className="inline-flex items-center gap-1.5 text-xs font-semibold text-slate-600 hover:text-slate-900 dark:text-slate-400 dark:hover:text-white cursor-pointer"
+            >
+              <ArrowLeft className="w-3.5 h-3.5" />
+              Back to Hub
+            </button>
+          ) : (
+            <span />
+          )}
           <button
             type="button"
             onClick={async () => {

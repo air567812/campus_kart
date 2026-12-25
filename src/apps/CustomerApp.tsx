@@ -577,7 +577,7 @@ export function CustomerApp() {
             {/* Campus Drop Point */}
             <button
               onClick={() => setLocPickerOpen(true)}
-              className="hidden md:flex items-center gap-1.5 rounded-xl px-2.5 py-1.5 text-xs text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800 max-w-[200px] cursor-pointer"
+              className="hidden xl:flex items-center gap-1.5 rounded-xl px-2.5 py-1.5 text-xs text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800 max-w-[160px] cursor-pointer"
             >
               <MapPin className="h-3.5 w-3.5 text-orange-500 shrink-0" />
               <span className="truncate font-medium">
