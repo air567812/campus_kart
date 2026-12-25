@@ -22,15 +22,28 @@ function AppRouter() {
       : null;
 
   const isHubOrDownloads = route === '/' || route === '' || route.startsWith('/downloads');
+  let allowHubViaLogo = false;
+  try {
+    allowHubViaLogo = sessionStorage.getItem('ck_hub_via_logo') === '1';
+  } catch {
+    allowHubViaLogo = false;
+  }
 
   React.useEffect(() => {
-    if (lockedHome && isHubOrDownloads) {
+    if (route.startsWith('/vendor') || route.startsWith('/rider') || route.startsWith('/admin')) {
+      try {
+        sessionStorage.removeItem('ck_hub_via_logo');
+      } catch {
+        // ignore
+      }
+    }
+    if (lockedHome && isHubOrDownloads && !allowHubViaLogo) {
       window.history.replaceState({}, '', lockedHome);
       navigate(lockedHome);
     }
-  }, [lockedHome, isHubOrDownloads, navigate]);
+  }, [lockedHome, isHubOrDownloads, allowHubViaLogo, route, navigate]);
 
-  const effectiveRoute = lockedHome && isHubOrDownloads ? lockedHome : route;
+  const effectiveRoute = lockedHome && isHubOrDownloads && !allowHubViaLogo ? lockedHome : route;
 
   let page = <LandingHub />;
   if (effectiveRoute.startsWith('/app')) page = <CustomerApp />;

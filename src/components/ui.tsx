@@ -4,10 +4,24 @@ import { humanizeStatus, statusBadgeTone } from '../lib/format';
 import { useCampusKart } from '../lib/store';
 
 export function BrandMark({ size = 'md', subtitle }: { size?: 'sm' | 'md' | 'lg'; subtitle?: string }) {
+  const { navigate } = useCampusKart();
   const box = size === 'sm' ? 'h-8 w-8 rounded-xl' : size === 'lg' ? 'h-12 w-12 rounded-2xl' : 'h-10 w-10 rounded-xl';
   const text = size === 'sm' ? 'text-base' : size === 'lg' ? 'text-2xl' : 'text-lg';
   return (
-    <div className="flex items-center gap-2.5 select-none">
+    <button
+      type="button"
+      onClick={() => {
+        try {
+          sessionStorage.setItem('ck_hub_via_logo', '1');
+        } catch {
+          // ignore storage errors
+        }
+        navigate('/');
+      }}
+      className="flex items-center gap-2.5 select-none text-left cursor-pointer transition hover:opacity-85 active:scale-[0.98] shrink-0"
+      title="Go to CampusKart Hub"
+      aria-label="Go to CampusKart Hub"
+    >
       <div className={`${box} bg-gradient-to-br from-orange-500 to-rose-600 flex items-center justify-center shadow-lg shadow-orange-500/25 shrink-0`}>
         <ShoppingBag className={size === 'sm' ? 'h-4 w-4 text-white' : size === 'lg' ? 'h-6 w-6 text-white' : 'h-5 w-5 text-white'} strokeWidth={2.5} />
       </div>
@@ -17,7 +31,7 @@ export function BrandMark({ size = 'md', subtitle }: { size?: 'sm' | 'md' | 'lg'
         </div>
         {subtitle && <div className="text-[11px] font-medium text-slate-500 dark:text-slate-400 truncate max-w-[160px]">{subtitle}</div>}
       </div>
-    </div>
+    </button>
   );
 }
 
