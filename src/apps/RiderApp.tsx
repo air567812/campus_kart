@@ -238,6 +238,77 @@ export function RiderApp() {
         appName="Delivery Partner App"
         role="delivery_partner"
         subtitle="Sign in and verify both your Email ID and Phone Number via OTP to accept deliveries, track earnings, and raise complaints."
+        signedOutFallback={
+          <main className="max-w-7xl mx-auto px-3 sm:px-6 py-8 sm:py-12">
+            <div className="grid lg:grid-cols-12 gap-6 items-stretch">
+              <div className="lg:col-span-7 rounded-3xl bg-gradient-to-br from-emerald-800 via-teal-900 to-slate-950 p-6 sm:p-10 text-white shadow-2xl flex flex-col justify-between gap-6">
+                <div className="flex flex-wrap items-center gap-2">
+                  <span className="inline-flex items-center gap-2 rounded-full bg-white/15 px-3.5 py-1.5 text-xs font-bold">
+                    <Bike className="h-3.5 w-3.5 text-emerald-300" /> Rider Portal · {activeCollege?.name || 'Parul University'}
+                  </span>
+                  <span className="rounded-full bg-emerald-500/30 border border-emerald-300/30 px-3 py-1 text-[11px] font-bold">
+                    100% Delivery Fee Goes to You
+                  </span>
+                </div>
+                <div className="space-y-3 max-w-xl">
+                  <h1 className="text-3xl sm:text-5xl font-extrabold tracking-tight leading-[1.08]">
+                    Deliver between lectures. Keep every rupee of the delivery fee.
+                  </h1>
+                  <p className="text-sm sm:text-base text-emerald-100/90 leading-relaxed">
+                    Go online only when you are free, get zone-matched orders near your hostel or block, verify handovers with 4-digit OTPs, and withdraw verified earnings to UPI.
+                  </p>
+                </div>
+
+                {/* Real distance slab earnings table */}
+                <div className="grid grid-cols-2 sm:grid-cols-4 gap-2.5">
+                  {[
+                    { range: '≤ 150 m', fee: '₹10' },
+                    { range: '151 – 300 m', fee: '₹15' },
+                    { range: '301 – 500 m', fee: '₹20' },
+                    { range: '> 500 m', fee: '₹30' },
+                  ].map((s) => (
+                    <div key={s.range} className="rounded-2xl bg-white/10 border border-white/15 p-3 text-center">
+                      <div className="text-[11px] text-emerald-100/80 font-semibold">{s.range}</div>
+                      <div className="text-xl font-extrabold text-white mt-0.5">{s.fee}</div>
+                      <div className="text-[10px] text-emerald-300 font-semibold">per drop</div>
+                    </div>
+                  ))}
+                </div>
+              </div>
+
+              <Card className="lg:col-span-5 p-6 sm:p-8 flex flex-col justify-between shadow-xl border-slate-200 dark:border-slate-800">
+                <div className="space-y-5">
+                  <div>
+                    <div className="text-xs font-bold uppercase tracking-wider text-emerald-600 dark:text-emerald-400">
+                      Student Delivery Partners
+                    </div>
+                    <h2 className="text-2xl font-extrabold text-slate-900 dark:text-white mt-1">
+                      Sign in as Rider
+                    </h2>
+                    <p className="text-xs sm:text-sm text-slate-500 dark:text-slate-400 mt-1.5">
+                      Pick your campus above, sign in, and go online whenever you have free hours.
+                    </p>
+                  </div>
+
+                  <div className="space-y-3 rounded-2xl bg-slate-50 dark:bg-slate-800/60 border border-slate-200/80 dark:border-slate-700/60 p-4 text-xs text-slate-700 dark:text-slate-200">
+                    <div className="flex items-center gap-2"><CheckCircle2 className="h-4 w-4 text-emerald-500 shrink-0" /> Flexible Start / Pause / Stop duty anytime</div>
+                    <div className="flex items-center gap-2"><CheckCircle2 className="h-4 w-4 text-emerald-500 shrink-0" /> Zone-first smart dispatch (walk, bicycle, EV, bike)</div>
+                    <div className="flex items-center gap-2"><CheckCircle2 className="h-4 w-4 text-emerald-500 shrink-0" /> Safe Pickup &amp; Delivery OTP + masked phone numbers</div>
+                    <div className="flex items-center gap-2"><CheckCircle2 className="h-4 w-4 text-emerald-500 shrink-0" /> Built-in SOS Alert &amp; Complaints help desk</div>
+                  </div>
+
+                  <Button size="lg" variant="emerald" className="w-full" onClick={() => openAuthModal('delivery_partner')}>
+                    <Bike className="h-4 w-4" /> Sign In / Register as Rider
+                  </Button>
+                </div>
+
+                <div className="mt-6 pt-4 border-t border-slate-100 dark:border-slate-800 text-[11px] text-center text-slate-500">
+                  Admin-verified accounts only · Payouts reconciled securely via UPI
+                </div>
+              </Card>
+            </div>
+          </main>
+        }
       >
       <main className="max-w-6xl mx-auto px-4 sm:px-6 pt-6 space-y-6">
         {loadError && (

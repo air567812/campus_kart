@@ -20,6 +20,8 @@ interface ContactOtpGateProps {
   appName: string;
   role: UserRole;
   subtitle?: string;
+  allowBrowseUnauth?: boolean;
+  signedOutFallback?: React.ReactNode;
   children: React.ReactNode;
 }
 
@@ -33,7 +35,14 @@ interface SendOtpResponse {
   notice?: string;
 }
 
-export function ContactOtpGate({ appName, role, subtitle, children }: ContactOtpGateProps) {
+export function ContactOtpGate({
+  appName,
+  role,
+  subtitle,
+  allowBrowseUnauth = false,
+  signedOutFallback,
+  children,
+}: ContactOtpGateProps) {
   const {
     authUser,
     authLoading,
@@ -46,6 +55,8 @@ export function ContactOtpGate({ appName, role, subtitle, children }: ContactOtp
     navigate,
     toast,
   } = useCampusKart();
+
+  const [showOtpModal, setShowOtpModal] = useState(false);
 
   // Email verification (Sandbox OTP, live Resend/SendGrid OTP, or real Firebase inbox link)
   const [emailLinkSent, setEmailLinkSent] = useState(false);
@@ -90,18 +101,27 @@ export function ContactOtpGate({ appName, role, subtitle, children }: ContactOtp
     setPhoneSandboxCode('');
   }, [authUser?.uid]);
 
+  useEffect(() => {
+    const onOpen = () => setShowOtpModal(true);
+    window.addEventListener('ck:open-otp', onOpen);
+    return () => window.removeEventListener('ck:open-otp', onOpen);
+  }, []);
+
   if (authLoading) {
+    if (allowBrowseUnauth) return <>{children}</>;
     return (
       <div className="min-h-[70vh] flex items-center justify-center px-4">
         <div className="flex items-center gap-3 rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 px-5 py-4 shadow-sm text-sm font-medium text-slate-600 dark:text-slate-300">
           <RefreshCw className="w-4 h-4 animate-spin text-orange-500" />
-          Checking verification status...
+          Loading...
         </div>
       </div>
     );
   }
 
   if (!authUser) {
+    if (allowBrowseUnauth) return <>{children}</>;
+    if (signedOutFallback) return <>{signedOutFallback}</>;
     return (
       <div className="min-h-[78vh] flex items-center justify-center px-4 py-10">
         <div className="w-full max-w-md rounded-3xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 p-7 sm:p-8 shadow-xl">
@@ -154,6 +174,7 @@ export function ContactOtpGate({ appName, role, subtitle, children }: ContactOtp
   }
 
   if (!otpStatus) {
+    if (allowBrowseUnauth) return <>{children}</>;
     return (
       <div className="min-h-[70vh] flex items-center justify-center px-4">
         <div className="flex flex-col items-center gap-3 rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 px-6 py-5 shadow-sm text-sm text-slate-600 dark:text-slate-300">
@@ -180,6 +201,32 @@ export function ContactOtpGate({ appName, role, subtitle, children }: ContactOtp
   const canEnter = Boolean(otpStatus.canEnterApp ?? otpStatus.fullyVerified);
   if (canEnter) {
     return <>{children}</>;
+  }
+
+  // Non-blocking banner on Customer storefront so browsing stays open like Blinkit/Swiggy
+  if (allowBrowseUnauth && !showOtpModal) {
+    return (
+      <>
+        <div className="max-w-7xl mx-auto px-3 sm:px-6 pt-3">
+          <div className="rounded-2xl border border-amber-300/80 dark:border-amber-700/60 bg-amber-50 dark:bg-amber-950/50 px-4 py-2.5 flex flex-wrap items-center justify-between gap-2 text-xs text-amber-950 dark:text-amber-200">
+            <div className="flex items-center gap-2 min-w-0">
+              <ShieldCheck className="w-4 h-4 text-amber-600 dark:text-amber-400 shrink-0" />
+              <span className="truncate">
+                Verify your <strong>Email &amp; Phone OTP</strong> to place orders and unlock account actions.
+              </span>
+            </div>
+            <button
+              type="button"
+              onClick={() => setShowOtpModal(true)}
+              className="shrink-0 rounded-xl bg-amber-600 hover:bg-amber-700 text-white font-bold px-3.5 py-1.5 text-xs cursor-pointer transition"
+            >
+              Verify Now
+            </button>
+          </div>
+        </div>
+        {children}
+      </>
+    );
   }
 
   const completedSteps =
@@ -625,9 +672,18 @@ export function ContactOtpGate({ appName, role, subtitle, children }: ContactOtp
         </div>
 
         <div className="mt-6 pt-4 border-t border-slate-200 dark:border-slate-800 flex flex-wrap items-center justify-between gap-3">
-          {!window.location.pathname.startsWith('/vendor') &&
-          !window.location.pathname.startsWith('/rider') &&
-          !window.location.pathname.startsWith('/admin') ? (
+          {allowBrowseUnauth ? (
+            <button
+              type="button"
+              onClick={() => setShowOtpModal(false)}
+              className="inline-flex items-center gap-1.5 text-xs font-semibold text-orange-600 hover:text-orange-700 dark:text-orange-400 cursor-pointer"
+            >
+              <ArrowLeft className="w-3.5 h-3.5" />
+              Back to Store
+            </button>
+          ) : !window.location.pathname.startsWith('/vendor') &&
+            !window.location.pathname.startsWith('/rider') &&
+            !window.location.pathname.startsWith('/admin') ? (
             <button
               type="button"
               onClick={() => navigate('/')}

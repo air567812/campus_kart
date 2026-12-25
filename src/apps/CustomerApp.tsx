@@ -405,7 +405,13 @@ export function CustomerApp() {
       setProfileSection('orders');
       toast(`Order ${res.order.orderNumber} placed!`, 'success', 'Track live status & your 4-digit delivery OTP.');
     } catch (err: any) {
-      toast('Order could not be placed', 'error', err?.message);
+      if (err?.code === 'OTP_VERIFICATION_REQUIRED' || /otp/i.test(err?.message || '')) {
+        setCartOpen(false);
+        window.dispatchEvent(new Event('ck:open-otp'));
+        toast('Verify Email & Phone OTP', 'info', 'Complete the 2 quick steps to confirm your order.');
+      } else {
+        toast('Order could not be placed', 'error', err?.message);
+      }
     } finally {
       setPlacing(false);
     }
@@ -634,6 +640,7 @@ export function CustomerApp() {
       <ContactOtpGate
         appName="Customer App"
         role="student"
+        allowBrowseUnauth
         subtitle={`Sign in with your verified @${activeCollege?.emailDomains?.[0] || 'paruluniversity.ac.in'} email and verify Email & Phone OTP to order from ${activeCollege?.name || 'your campus'}.`}
       >
         <main className="max-w-7xl mx-auto px-3 sm:px-6 pt-4 space-y-5">
@@ -1409,6 +1416,29 @@ export function CustomerApp() {
           )}
         </main>
       </ContactOtpGate>
+
+      {/* Floating Blinkit-style Sticky Cart Bar */}
+      {cartCount > 0 && !cartOpen && (
+        <div className="fixed bottom-20 lg:bottom-6 left-3 right-3 lg:left-auto lg:right-6 lg:w-96 z-40 animate-fade-up">
+          <button
+            onClick={() => setCartOpen(true)}
+            className="w-full rounded-2xl bg-emerald-600 hover:bg-emerald-700 text-white px-4 py-3.5 shadow-2xl shadow-emerald-900/30 flex items-center justify-between gap-3 cursor-pointer transition active:scale-[0.99]"
+          >
+            <div className="flex items-center gap-3 text-left">
+              <div className="h-9 w-9 rounded-xl bg-white/20 flex items-center justify-center shrink-0">
+                <ShoppingCart className="h-4 w-4" />
+              </div>
+              <div>
+                <div className="text-[11px] font-bold opacity-90">{cartCount} {cartCount === 1 ? 'item' : 'items'}</div>
+                <div className="text-sm font-extrabold">{formatINR(cartSubtotal)}</div>
+              </div>
+            </div>
+            <div className="text-sm font-extrabold flex items-center gap-1">
+              View Cart <ChevronRight className="h-4 w-4" />
+            </div>
+          </button>
+        </div>
+      )}
 
       {/* Mobile Bottom Nav (Home · Profile · Cart) */}
       <nav className="lg:hidden fixed bottom-0 left-0 right-0 z-40 border-t border-slate-200 dark:border-slate-800 bg-white/95 dark:bg-slate-950/95 backdrop-blur-md grid grid-cols-3 h-16">

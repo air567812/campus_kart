@@ -531,6 +531,93 @@ export function VendorApp() {
         appName="Vendor Studio"
         role="vendor"
         subtitle="Sign in with your own email ID and verify both Email & Phone OTP to manage your shops, scan menus, and process orders."
+        signedOutFallback={
+          <main className="max-w-7xl mx-auto px-3 sm:px-6 py-8 sm:py-12">
+            <div className="grid lg:grid-cols-12 gap-6 items-stretch">
+              <div className="lg:col-span-7 relative rounded-3xl overflow-hidden shadow-2xl min-h-[380px] flex flex-col justify-between p-6 sm:p-10 text-white">
+                <img src="/images/hero-cafe.jpg" alt="CampusKart Restaurant Partner" className="absolute inset-0 w-full h-full object-cover" />
+                <div className="absolute inset-0 bg-gradient-to-t from-slate-950 via-indigo-950/85 to-indigo-950/45" />
+                <div className="relative z-10 flex items-center justify-between gap-2">
+                  <span className="inline-flex items-center gap-2 rounded-full bg-white/15 backdrop-blur px-3.5 py-1.5 text-xs font-bold">
+                    <Store className="h-3.5 w-3.5 text-indigo-300" /> Partner Portal · {activeCollege?.name || 'Parul University'}
+                  </span>
+                </div>
+                <div className="relative z-10 space-y-4 max-w-xl">
+                  <h1 className="text-3xl sm:text-5xl font-extrabold tracking-tight leading-[1.08]">
+                    Grow your restaurant or shop on campus.
+                  </h1>
+                  <p className="text-sm sm:text-base text-indigo-100/90 leading-relaxed">
+                    Receive live student &amp; faculty orders, scan printed menu photos into orderable items in seconds, and get fast payouts straight to your UPI handle.
+                  </p>
+                  <div className="grid sm:grid-cols-3 gap-3 pt-2">
+                    <div className="rounded-2xl bg-white/10 backdrop-blur-md border border-white/15 p-3.5">
+                      <Camera className="h-5 w-5 text-amber-300 mb-1.5" />
+                      <div className="text-xs font-extrabold">Menu by Image</div>
+                      <div className="text-[11px] text-indigo-100/80 mt-0.5">Snap menu photo, auto-extract prices &amp; Veg labels</div>
+                    </div>
+                    <div className="rounded-2xl bg-white/10 backdrop-blur-md border border-white/15 p-3.5">
+                      <IndianRupee className="h-5 w-5 text-emerald-300 mb-1.5" />
+                      <div className="text-xs font-extrabold">₹20 Daily Bonus</div>
+                      <div className="text-[11px] text-indigo-100/80 mt-0.5">Extra reward every 10th delivered order per day</div>
+                    </div>
+                    <div className="rounded-2xl bg-white/10 backdrop-blur-md border border-white/15 p-3.5">
+                      <Clock className="h-5 w-5 text-sky-300 mb-1.5" />
+                      <div className="text-xs font-extrabold">Smart Dispatch</div>
+                      <div className="text-[11px] text-indigo-100/80 mt-0.5">Nearest zone rider alerted automatically</div>
+                    </div>
+                  </div>
+                </div>
+              </div>
+
+              <Card className="lg:col-span-5 p-6 sm:p-8 flex flex-col justify-between shadow-xl border-slate-200 dark:border-slate-800">
+                <div className="space-y-5">
+                  <div>
+                    <div className="text-xs font-bold uppercase tracking-wider text-indigo-600 dark:text-indigo-400">
+                      Shop &amp; Restaurant Owners
+                    </div>
+                    <h2 className="text-2xl font-extrabold text-slate-900 dark:text-white mt-1">
+                      Sign in to Vendor Studio
+                    </h2>
+                    <p className="text-xs sm:text-sm text-slate-500 dark:text-slate-400 mt-1.5">
+                      Use <strong>any personal or business email</strong> (Gmail, Outlook, etc.) — no College ID required.
+                    </p>
+                  </div>
+
+                  <div className="space-y-3 rounded-2xl bg-slate-50 dark:bg-slate-800/60 border border-slate-200/80 dark:border-slate-700/60 p-4 text-xs text-slate-700 dark:text-slate-200">
+                    <div className="font-bold text-slate-900 dark:text-white">What you need to list your shop:</div>
+                    <div className="flex items-center gap-2"><CheckCircle2 className="h-4 w-4 text-emerald-500 shrink-0" /> Own Email ID &amp; +91 Mobile OTP</div>
+                    <div className="flex items-center gap-2"><CheckCircle2 className="h-4 w-4 text-emerald-500 shrink-0" /> Valid UPI Handle for payouts (e.g. shop@upi)</div>
+                    <div className="flex items-center gap-2"><CheckCircle2 className="h-4 w-4 text-emerald-500 shrink-0" /> 14-digit FSSAI Licence Number</div>
+                  </div>
+
+                  <div className="space-y-2.5">
+                    <Button size="lg" variant="indigo" className="w-full" onClick={() => openAuthModal('vendor')}>
+                      <Mail className="h-4 w-4" /> Sign In / Create Account
+                    </Button>
+                    <p className="text-[11px] text-center text-slate-400">
+                      Supports Restaurant, Kitchen, Food Stall, Bakery &amp; Cafe, Grocery, Stationery &amp; Beverages.
+                    </p>
+                  </div>
+                </div>
+
+                <div className="mt-6 pt-4 border-t border-slate-100 dark:border-slate-800 grid grid-cols-3 gap-2 text-center">
+                  <div>
+                    <div className="text-lg font-extrabold text-slate-900 dark:text-white">{colleges.length}</div>
+                    <div className="text-[10px] font-semibold text-slate-500">Campuses</div>
+                  </div>
+                  <div>
+                    <div className="text-lg font-extrabold text-emerald-600 dark:text-emerald-400">5–10%</div>
+                    <div className="text-[10px] font-semibold text-slate-500">Platform Fee</div>
+                  </div>
+                  <div>
+                    <div className="text-lg font-extrabold text-indigo-600 dark:text-indigo-400">₹5</div>
+                    <div className="text-[10px] font-semibold text-slate-500">College Cut</div>
+                  </div>
+                </div>
+              </Card>
+            </div>
+          </main>
+        }
       >
       <main className="max-w-7xl mx-auto px-3 sm:px-6 pt-5 space-y-5">
         {loadError && (
