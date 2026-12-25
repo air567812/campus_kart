@@ -185,6 +185,14 @@ export interface Vendor {
   minOrderAmount: number;
   commissionRatePct: number;
   verificationStatus: 'pending' | 'approved' | 'rejected' | 'suspended';
+  isPureVeg?: boolean;
+  compliance?: {
+    hasUpi: boolean;
+    hasFssai: boolean;
+    ready: boolean;
+    upiHandleMasked: string;
+    fssaiMasked: string;
+  };
   createdAt?: string;
   updatedAt?: string;
 }

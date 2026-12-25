@@ -138,8 +138,8 @@ def write_manifest(app_dir: Path, app: dict):
     manifest = f'''<?xml version="1.0" encoding="utf-8"?>
 <manifest xmlns:android="http://schemas.android.com/apk/res/android"
     package="{app["package"]}"
-    android:versionCode="3"
-    android:versionName="1.2.0">
+    android:versionCode="4"
+    android:versionName="1.3.0">
 
     <uses-sdk android:minSdkVersion="24" android:targetSdkVersion="35" />
     <uses-permission android:name="android.permission.INTERNET" />
@@ -147,6 +147,8 @@ def write_manifest(app_dir: Path, app: dict):
     <uses-permission android:name="android.permission.ACCESS_FINE_LOCATION" />
     <uses-permission android:name="android.permission.ACCESS_COARSE_LOCATION" />
     <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
+    <uses-permission android:name="android.permission.CAMERA" />
+    <uses-feature android:name="android.hardware.camera" android:required="false" />
 
     <application
         android:allowBackup="true"
@@ -298,6 +300,63 @@ public class MainActivity extends Activity {{
         root.addView(webView, new FrameLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT,
                 ViewGroup.LayoutParams.MATCH_PARENT));
+
+        // Lightweight native pull-to-refresh banner (zero extra AndroidX dependency)
+        final TextView pullBadge = new TextView(this);
+        pullBadge.setText("↓ Release to refresh");
+        pullBadge.setTextSize(12);
+        pullBadge.setTypeface(null, Typeface.BOLD);
+        pullBadge.setTextColor(Color.WHITE);
+        pullBadge.setBackgroundColor(Color.parseColor("{app["primary"]}"));
+        pullBadge.setPadding(36, 14, 36, 14);
+        pullBadge.setVisibility(View.GONE);
+        FrameLayout.LayoutParams pullParams = new FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT);
+        pullParams.gravity = Gravity.TOP | Gravity.CENTER_HORIZONTAL;
+        pullParams.topMargin = 20;
+        root.addView(pullBadge, pullParams);
+
+        final float[] touchStartY = new float[]{{ -1f }};
+        final boolean[] readyToRefresh = new boolean[]{{ false }};
+        webView.setOnTouchListener((v, event) -> {{
+            if (event.getAction() == android.view.MotionEvent.ACTION_DOWN) {{
+                if (webView.getScrollY() <= 2) {{
+                    touchStartY[0] = event.getRawY();
+                }} else {{
+                    touchStartY[0] = -1f;
+                }}
+                readyToRefresh[0] = false;
+            }} else if (event.getAction() == android.view.MotionEvent.ACTION_MOVE && touchStartY[0] >= 0f) {{
+                float delta = event.getRawY() - touchStartY[0];
+                if (delta > 110f && webView.getScrollY() <= 2) {{
+                    pullBadge.setVisibility(View.VISIBLE);
+                    if (delta > 210f) {{
+                        pullBadge.setText("↻ Release to refresh data");
+                        readyToRefresh[0] = true;
+                    }} else {{
+                        pullBadge.setText("↓ Pull down to refresh");
+                        readyToRefresh[0] = false;
+                    }}
+                }}
+            }} else if (event.getAction() == android.view.MotionEvent.ACTION_UP || event.getAction() == android.view.MotionEvent.ACTION_CANCEL) {{
+                if (readyToRefresh[0]) {{
+                    pullBadge.setText("Refreshing...");
+                    webView.evaluateJavascript(
+                        "(function(){{ if (window.__ckAppReady !== false) {{ window.dispatchEvent(new Event('ck:refresh')); return 'ok'; }} return 'reload'; }})()",
+                        result -> {{
+                            if (result != null && result.contains("reload")) webView.reload();
+                        }}
+                    );
+                    pullBadge.postDelayed(() -> pullBadge.setVisibility(View.GONE), 900);
+                }} else {{
+                    pullBadge.setVisibility(View.GONE);
+                }}
+                touchStartY[0] = -1f;
+                readyToRefresh[0] = false;
+            }}
+            return false;
+        }});
 
         progressBar = new ProgressBar(this, null, android.R.attr.progressBarStyleHorizontal);
         progressBar.setMax(100);
@@ -453,6 +512,12 @@ public class MainActivity extends Activity {{
                 }}
 
                 if (host.equals(APP_HOST) || host.endsWith(".run.app") || host.endsWith(".cloud.run")) {{
+                    String path = uri.getPath() != null ? uri.getPath() : "/";
+                    boolean isLockedApp = START_URL.endsWith("/vendor") || START_URL.endsWith("/rider");
+                    if (isLockedApp && (path.equals("/") || path.isEmpty() || path.startsWith("/downloads"))) {{
+                        view.loadUrl(START_URL);
+                        return true;
+                    }}
                     return false;
                 }}
 
@@ -490,7 +555,8 @@ public class MainActivity extends Activity {{
                 if (filePathCallback != null) filePathCallback.onReceiveValue(null);
                 filePathCallback = callback;
                 try {{
-                    startActivityForResult(params.createIntent(), FILE_CHOOSER_REQUEST);
+                    Intent intent = params.createIntent();
+                    startActivityForResult(intent, FILE_CHOOSER_REQUEST);
                     return true;
                 }} catch (Exception e) {{
                     filePathCallback = null;
@@ -512,6 +578,13 @@ public class MainActivity extends Activity {{
 
     @Override
     public void onBackPressed() {{
+        boolean isLockedApp = START_URL.endsWith("/vendor") || START_URL.endsWith("/rider");
+        String current = webView != null && webView.getUrl() != null ? webView.getUrl() : START_URL;
+        String currentPath = Uri.parse(current).getPath() != null ? Uri.parse(current).getPath() : "/";
+        if (isLockedApp && (currentPath.equals("/vendor") || currentPath.equals("/rider") || currentPath.equals("/"))) {{
+            moveTaskToBack(true);
+            return;
+        }}
         if (webView != null && webView.canGoBack()) {{
             webView.goBack();
         }} else {{

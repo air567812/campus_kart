@@ -414,24 +414,39 @@ export function CampusKartProvider({ children }: { children: React.ReactNode }) 
   const selectCollege = useCallback(
     async (collegeId: string) => {
       if (activeCollege?.id === collegeId) return;
+      if (auth.currentUser) {
+        try {
+          await apiRequest('/api/me/college', {
+            method: 'PUT',
+            body: JSON.stringify({ collegeId }),
+          });
+        } catch (err: any) {
+          toast('Cannot switch university', 'error', err?.message || 'Your email domain is not allowed for this university.');
+          return;
+        }
+      }
       setCart([]);
       await loadCollegeBootstrap(collegeId);
+      if (auth.currentUser) {
+        refreshMe().catch(() => {});
+      }
       const found = colleges.find((c) => c.id === collegeId);
       if (found) toast(`Switched to ${found.name}`, 'info', 'Catalog & pricing updated for your campus.');
     },
-    [activeCollege?.id, colleges, loadCollegeBootstrap, toast]
+    [activeCollege?.id, colleges, loadCollegeBootstrap, refreshMe, toast]
   );
 
   const refreshCatalog = useCallback(
     async (collegeId?: string) => {
       const cid = collegeId || activeCollege?.id;
-      if (cid) await loadCollegeBootstrap(cid);
-      try {
-        const res = await apiRequest<{ colleges: College[] }>('/api/colleges', {}, false);
-        setColleges(res.colleges || []);
-      } catch {
-        // ignore
-      }
+      const tasks: Promise<any>[] = [];
+      if (cid) tasks.push(loadCollegeBootstrap(cid));
+      tasks.push(
+        apiRequest<{ colleges: College[] }>('/api/colleges', {}, false)
+          .then((res) => setColleges(res.colleges || []))
+          .catch(() => {})
+      );
+      await Promise.all(tasks);
     },
     [activeCollege?.id, loadCollegeBootstrap]
   );

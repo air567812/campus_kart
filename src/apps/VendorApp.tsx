@@ -16,18 +16,22 @@ import {
   LogOut,
   Building2,
   Camera,
+  ShieldAlert,
 } from 'lucide-react';
 import { BarChart, Bar, XAxis, YAxis, Tooltip, ResponsiveContainer } from 'recharts';
 import { apiRequest } from '../lib/api';
 import { formatINR, formatTimeAgo } from '../lib/format';
 import { useCampusKart } from '../lib/store';
-import { BrandMark, Button, Card, EcosystemNavBar, EmptyState, Modal, StatTile, StatusBadge, ThemeToggle } from '../components/ui';
+import { BrandMark, Button, Card, EmptyState, Modal, StatTile, StatusBadge, ThemeToggle } from '../components/ui';
 import { MenuImageScanner } from '../components/MenuImageScanner';
 import { ContactOtpGate } from '../components/ContactOtpGate';
 import type { Order, PayoutRecord, Product, Vendor } from '../lib/types';
 
+const UPI_REGEX = /^[a-zA-Z0-9._-]{2,256}@[a-zA-Z]{2,64}$/;
+const FSSAI_REGEX = /^\d{14}$/;
+
 export function VendorApp() {
-  const { authUser, colleges, activeCollege, openAuthModal, handleSignOut, toast, refreshCatalog } = useCampusKart();
+  const { authUser, colleges, activeCollege, selectCollege, openAuthModal, handleSignOut, toast, refreshCatalog } = useCampusKart();
   const [tab, setTab] = useState<'orders' | 'menu' | 'analytics'>('orders');
   const [vendors, setVendors] = useState<Vendor[]>([]);
   const [selectedVendorId, setSelectedVendorId] = useState<string>('');
@@ -37,9 +41,20 @@ export function VendorApp() {
   const [payouts, setPayouts] = useState<PayoutRecord[]>([]);
   const [analytics, setAnalytics] = useState<any>(null);
   const [loading, setLoading] = useState(false);
+  const [loadError, setLoadError] = useState('');
+
+  // Logout confirmation modal
+  const [logoutConfirmOpen, setLogoutConfirmOpen] = useState(false);
+
+  // Compliance modal for existing shops missing UPI or 14-digit FSSAI
+  const [complianceModalOpen, setComplianceModalOpen] = useState(false);
+  const [complianceForm, setComplianceForm] = useState({ upiHandle: '', fssaiOrLicenseRef: '' });
+  const [complianceError, setComplianceError] = useState('');
+  const [savingCompliance, setSavingCompliance] = useState(false);
 
   // Add Shop modal & registration form
   const [addShopOpen, setAddShopOpen] = useState(false);
+  const [regError, setRegError] = useState('');
   const [regForm, setRegForm] = useState({
     collegeId: activeCollege?.id || 'parul-university',
     name: '',
@@ -56,14 +71,14 @@ export function VendorApp() {
   });
   const [registering, setRegistering] = useState(false);
 
-  // Pre-fill owner name & own email ID once signed in
+  // Pre-fill owner name, email & selected campus
   useEffect(() => {
     if (authUser) {
       setRegForm((prev) => ({
         ...prev,
         ownerName: prev.ownerName || authUser.displayName || '',
         email: prev.email || authUser.email || '',
-        collegeId: prev.collegeId || activeCollege?.id || colleges[0]?.id || 'parul-university',
+        collegeId: activeCollege?.id || prev.collegeId || colleges[0]?.id || 'parul-university',
       }));
     }
   }, [authUser, activeCollege?.id, colleges]);
@@ -90,16 +105,24 @@ export function VendorApp() {
 
   const selectedVendorIdRef = React.useRef(selectedVendorId);
   selectedVendorIdRef.current = selectedVendorId;
+  const activeCollegeIdRef = React.useRef(activeCollege?.id || '');
+  activeCollegeIdRef.current = activeCollege?.id || '';
   const inFlightRef = React.useRef(false);
 
   const loadDashboard = useCallback(
     async (vendorIdOverride?: string, silent = false) => {
       if (!authUser || (inFlightRef.current && !vendorIdOverride)) return;
       inFlightRef.current = true;
-      if (!silent) setLoading(true);
+      if (!silent) {
+        setLoading(true);
+        setLoadError('');
+      }
       try {
         const targetId = vendorIdOverride ?? selectedVendorIdRef.current;
-        const qs = targetId ? `?vendorId=${encodeURIComponent(targetId)}` : '';
+        const params = new URLSearchParams();
+        if (targetId) params.set('vendorId', targetId);
+        if (activeCollegeIdRef.current) params.set('collegeId', activeCollegeIdRef.current);
+        const qs = params.toString() ? `?${params.toString()}` : '';
         const data = await apiRequest<{
           vendor: Vendor | null;
           vendors: Vendor[];
@@ -113,13 +136,20 @@ export function VendorApp() {
         if (data.vendor?.id && data.vendor.id !== selectedVendorIdRef.current) {
           selectedVendorIdRef.current = data.vendor.id;
           setSelectedVendorId(data.vendor.id);
+        } else if (!data.vendor) {
+          selectedVendorIdRef.current = '';
+          setSelectedVendorId('');
         }
         setProducts(data.products || []);
         setOrders(data.orders || []);
         setPayouts(data.payouts || []);
         setAnalytics(data.analytics);
       } catch (err: any) {
-        if (!silent) toast('Could not load vendor dashboard', 'error', err?.message);
+        if (!silent) {
+          const msg = err?.message || 'Could not load vendor dashboard.';
+          setLoadError(msg);
+          toast('Could not load vendor dashboard', 'error', msg);
+        }
       } finally {
         inFlightRef.current = false;
         if (!silent) setLoading(false);
@@ -127,6 +157,10 @@ export function VendorApp() {
     },
     [authUser, toast]
   );
+
+  const handleRefreshAll = useCallback(async () => {
+    await Promise.all([loadDashboard(), refreshCatalog(activeCollegeIdRef.current || undefined)]);
+  }, [loadDashboard, refreshCatalog]);
 
   useEffect(() => {
     loadDashboard();
@@ -136,14 +170,35 @@ export function VendorApp() {
     };
     const t = setInterval(tick, 20_000);
     document.addEventListener('visibilitychange', tick);
+    window.addEventListener('ck:refresh', handleRefreshAll);
     return () => {
       clearInterval(t);
       document.removeEventListener('visibilitychange', tick);
+      window.removeEventListener('ck:refresh', handleRefreshAll);
     };
-  }, [authUser, loadDashboard]);
+  }, [authUser, loadDashboard, handleRefreshAll]);
+
+  const handleCollegeChange = async (collegeId: string) => {
+    setSelectedVendorId('');
+    selectedVendorIdRef.current = '';
+    activeCollegeIdRef.current = collegeId;
+    await selectCollege(collegeId);
+    await loadDashboard();
+  };
 
   const handleRegisterVendor = async (e: React.FormEvent) => {
     e.preventDefault();
+    setRegError('');
+    const upi = regForm.upiHandle.trim();
+    const fssai = regForm.fssaiOrLicenseRef.replace(/\s+/g, '');
+    if (!UPI_REGEX.test(upi)) {
+      setRegError('Enter a valid UPI handle for payouts (example: yourshop@upi or name@okaxis).');
+      return;
+    }
+    if (!FSSAI_REGEX.test(fssai)) {
+      setRegError('Enter a valid 14-digit FSSAI licence number (digits only).');
+      return;
+    }
     setRegistering(true);
     try {
       const selectedCollege = colleges.find((c) => c.id === regForm.collegeId);
@@ -151,6 +206,8 @@ export function VendorApp() {
         method: 'POST',
         body: JSON.stringify({
           ...regForm,
+          upiHandle: upi,
+          fssaiOrLicenseRef: fssai,
           email: regForm.email.trim() || authUser?.email || '',
           zone: regForm.zone.trim() || selectedCollege?.deliveryZones?.[0] || 'Central Campus',
         }),
@@ -166,17 +223,55 @@ export function VendorApp() {
         upiHandle: '',
         fssaiOrLicenseRef: '',
       }));
+      await selectCollege(res.vendor.collegeId);
       setSelectedVendorId(res.vendor.id);
       await loadDashboard(res.vendor.id);
       await refreshCatalog(res.vendor.collegeId);
     } catch (err: any) {
+      setRegError(err?.message || 'Could not add shop.');
       toast('Could not add shop', 'error', err?.message);
     } finally {
       setRegistering(false);
     }
   };
 
+  const handleSaveCompliance = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!vendor) return;
+    setComplianceError('');
+    const upi = complianceForm.upiHandle.trim();
+    const fssai = complianceForm.fssaiOrLicenseRef.replace(/\s+/g, '');
+    if (!UPI_REGEX.test(upi)) {
+      setComplianceError('Enter a valid UPI handle (example: yourshop@upi).');
+      return;
+    }
+    if (!FSSAI_REGEX.test(fssai)) {
+      setComplianceError('Enter an exact 14-digit FSSAI licence number.');
+      return;
+    }
+    setSavingCompliance(true);
+    try {
+      await apiRequest('/api/vendor/compliance', {
+        method: 'PUT',
+        body: JSON.stringify({ vendorId: vendor.id, upiHandle: upi, fssaiOrLicenseRef: fssai }),
+      });
+      toast('UPI & FSSAI saved!', 'success', 'Your shop can now accept new orders.');
+      setComplianceModalOpen(false);
+      setComplianceForm({ upiHandle: '', fssaiOrLicenseRef: '' });
+      await loadDashboard(vendor.id);
+    } catch (err: any) {
+      setComplianceError(err?.message || 'Could not save compliance details.');
+    } finally {
+      setSavingCompliance(false);
+    }
+  };
+
   const handleOrderAction = async (orderId: string, action: string, reason?: string) => {
+    if (action === 'accept' && vendor?.compliance && !vendor.compliance.ready) {
+      setComplianceModalOpen(true);
+      toast('Complete UPI & FSSAI first', 'error', 'Fill in your payout UPI handle and 14-digit FSSAI licence before accepting orders.');
+      return;
+    }
     try {
       const res = await apiRequest<any>(`/api/vendor/orders/${orderId}/action`, {
         method: 'POST',
@@ -190,6 +285,9 @@ export function VendorApp() {
       setRejectOrder(null);
       await loadDashboard();
     } catch (err: any) {
+      if (err?.code === 'COMPLIANCE_REQUIRED') {
+        setComplianceModalOpen(true);
+      }
       toast('Action failed', 'error', err?.message);
     }
   };
@@ -312,7 +410,7 @@ export function VendorApp() {
               <option value="food_stall">Food Stall / Fast Food</option>
               <option value="bakery_cafe">Bakery &amp; Cafe</option>
               <option value="grocery">Grocery &amp; Essentials</option>
-              <option value="stationery">Stationery &amp; Print</option>
+              <option value="stationery">Stationery &amp; Supplies</option>
               <option value="beverages">Beverages &amp; Juice</option>
             </select>
           </div>
@@ -330,11 +428,40 @@ export function VendorApp() {
             ))}
           </select>
           <input placeholder="Operating Hours (e.g. 9 AM – 10 PM)" value={regForm.operatingHours} onChange={(e) => setRegForm({ ...regForm, operatingHours: e.target.value })} className="rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 px-3 py-2.5 text-sm" />
-          <input placeholder="UPI Handle for Payouts" value={regForm.upiHandle} onChange={(e) => setRegForm({ ...regForm, upiHandle: e.target.value })} className="rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 px-3 py-2.5 text-sm" />
+          <div>
+            <input
+              required
+              placeholder="UPI Handle for Payouts * (e.g. shop@upi)"
+              value={regForm.upiHandle}
+              onChange={(e) => { setRegForm({ ...regForm, upiHandle: e.target.value }); setRegError(''); }}
+              className="w-full rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 px-3 py-2.5 text-sm"
+            />
+          </div>
         </div>
 
-        <input placeholder="FSSAI / Shop License Reference (optional)" value={regForm.fssaiOrLicenseRef} onChange={(e) => setRegForm({ ...regForm, fssaiOrLicenseRef: e.target.value })} className="w-full rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 px-3 py-2.5 text-sm" />
+        <div>
+          <input
+            required
+            inputMode="numeric"
+            maxLength={14}
+            pattern="\d{14}"
+            placeholder="14-digit FSSAI Licence Number * (digits only)"
+            value={regForm.fssaiOrLicenseRef}
+            onChange={(e) => {
+              setRegForm({ ...regForm, fssaiOrLicenseRef: e.target.value.replace(/\D/g, '').slice(0, 14) });
+              setRegError('');
+            }}
+            className="w-full rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 px-3 py-2.5 text-sm font-mono"
+          />
+          <div className="text-[10px] text-slate-500 mt-1">Mandatory: valid UPI ID for payouts &amp; 14-digit FSSAI licence number.</div>
+        </div>
         <textarea placeholder="Short description of your dishes, groceries or supplies..." value={regForm.description} onChange={(e) => setRegForm({ ...regForm, description: e.target.value })} rows={2} className="w-full rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 px-3 py-2.5 text-sm" />
+
+        {regError && (
+          <div role="alert" className="rounded-xl border border-rose-300 dark:border-rose-700 bg-rose-50 dark:bg-rose-950/60 px-3 py-2 text-xs font-semibold text-rose-700 dark:text-rose-200">
+            {regError}
+          </div>
+        )}
 
         <Button type="submit" variant="indigo" size="lg" className="w-full" disabled={registering}>
           <Plus className="h-4 w-4" /> {registering ? 'Adding Shop...' : 'Add Shop & Submit for Approval'}
@@ -347,25 +474,47 @@ export function VendorApp() {
     <div className="min-h-screen bg-slate-50 dark:bg-slate-950 pb-16 overflow-x-hidden">
       <header className="sticky top-0 z-40 border-b border-indigo-200/60 dark:border-indigo-900/50 bg-white/95 dark:bg-slate-950/95 backdrop-blur-md">
         <div className="max-w-7xl mx-auto px-3 sm:px-6 h-16 flex items-center justify-between gap-2">
-          <BrandMark size="sm" subtitle="Vendor Studio" />
-          <EcosystemNavBar />
+          <div className="flex items-center gap-2.5 min-w-0">
+            <BrandMark size="sm" subtitle="Vendor Studio" />
+            {colleges.length > 0 && (
+              <select
+                aria-label="Select university"
+                value={activeCollege?.id || ''}
+                onChange={(e) => handleCollegeChange(e.target.value)}
+                className="rounded-xl border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-900 px-2.5 py-1.5 text-xs font-bold max-w-[140px] sm:max-w-[200px]"
+              >
+                {colleges.map((c) => (
+                  <option key={c.id} value={c.id}>{c.shortName}</option>
+                ))}
+              </select>
+            )}
+          </div>
           <div className="flex items-center gap-1.5 sm:gap-2 shrink-0">
             <ThemeToggle />
             {authUser && (
               <>
                 <Button size="sm" variant="indigo" onClick={() => setAddShopOpen(true)}>
-                  <Plus className="h-3.5 w-3.5" /> <span>Add Shop</span>
+                  <Plus className="h-3.5 w-3.5" /> <span className="hidden sm:inline">Add Shop</span>
                 </Button>
-                <Button size="sm" variant="outline" onClick={() => loadDashboard()} disabled={loading} aria-label="Refresh">
+                <Button
+                  size="sm"
+                  variant="outline"
+                  onClick={handleRefreshAll}
+                  disabled={loading}
+                  aria-label="Refresh"
+                  title="Refresh vendor data"
+                >
                   <RefreshCw className={`h-3.5 w-3.5 ${loading ? 'animate-spin' : ''}`} />
+                  <span className="hidden sm:inline">{loading ? 'Syncing' : 'Refresh'}</span>
                 </Button>
                 <button
-                  onClick={handleSignOut}
-                  className="h-9 w-9 inline-flex items-center justify-center rounded-xl border border-slate-200 dark:border-slate-800 hover:bg-slate-100 dark:hover:bg-slate-800 cursor-pointer"
-                  title="Sign out"
-                  aria-label="Sign out"
+                  onClick={() => setLogoutConfirmOpen(true)}
+                  className="h-9 px-2.5 inline-flex items-center gap-1.5 rounded-xl border border-slate-200 dark:border-slate-800 hover:bg-rose-50 dark:hover:bg-rose-950/40 hover:text-rose-600 text-xs font-bold cursor-pointer"
+                  title="Logout"
+                  aria-label="Logout"
                 >
                   <LogOut className="h-4 w-4" />
+                  <span className="hidden md:inline">Logout</span>
                 </button>
               </>
             )}
@@ -384,6 +533,14 @@ export function VendorApp() {
         subtitle="Sign in with your own email ID and verify both Email & Phone OTP to manage your shops, scan menus, and process orders."
       >
       <main className="max-w-7xl mx-auto px-3 sm:px-6 pt-5 space-y-5">
+        {loadError && (
+          <div className="rounded-2xl border border-rose-300 dark:border-rose-700 bg-rose-50 dark:bg-rose-950/60 px-4 py-2.5 flex items-center justify-between gap-3 text-xs text-rose-800 dark:text-rose-200">
+            <span>{loadError}</span>
+            <Button size="sm" variant="danger" onClick={handleRefreshAll}>
+              <RefreshCw className="h-3 w-3" /> Retry
+            </Button>
+          </div>
+        )}
         {!authUser ? (
           <Card className="p-6 sm:p-10 bg-gradient-to-br from-indigo-900 to-violet-950 text-white border-0">
             <div className="max-w-xl space-y-4">
@@ -448,6 +605,24 @@ export function VendorApp() {
                 >
                   <Plus className="h-3.5 w-3.5" /> Add New Shop
                 </button>
+              </div>
+            )}
+
+            {/* Compliance Banner for existing shops missing UPI or 14-digit FSSAI */}
+            {vendor.compliance && !vendor.compliance.ready && (
+              <div className="rounded-2xl border border-amber-300 dark:border-amber-600/50 bg-amber-50 dark:bg-amber-950/40 p-4 flex flex-wrap items-center justify-between gap-3">
+                <div className="flex items-start gap-2.5 text-xs text-amber-900 dark:text-amber-200">
+                  <ShieldAlert className="h-5 w-5 text-amber-600 shrink-0 mt-0.5" />
+                  <div>
+                    <div className="font-extrabold">Action Required Before Accepting New Orders</div>
+                    <div className="mt-0.5">
+                      Missing: {!vendor.compliance.hasUpi ? 'Valid UPI Handle' : ''}{!vendor.compliance.hasUpi && !vendor.compliance.hasFssai ? ' & ' : ''}{!vendor.compliance.hasFssai ? '14-digit FSSAI Licence Number' : ''}.
+                    </div>
+                  </div>
+                </div>
+                <Button size="sm" variant="primary" onClick={() => setComplianceModalOpen(true)}>
+                  Complete UPI &amp; FSSAI
+                </Button>
               </div>
             )}
 
@@ -691,6 +866,73 @@ export function VendorApp() {
           }}
         />
       )}
+
+      {/* Compliance Update Modal (Existing Shops) */}
+      <Modal
+        open={complianceModalOpen}
+        onClose={() => setComplianceModalOpen(false)}
+        title="Complete Payout & FSSAI Details"
+        subtitle={vendor ? `Required before ${vendor.name} can accept new orders.` : ''}
+      >
+        <form onSubmit={handleSaveCompliance} className="space-y-3">
+          <div>
+            <label className="block text-xs font-semibold mb-1">UPI Handle for Payouts *</label>
+            <input
+              required
+              placeholder="e.g. yourshop@upi or name@okaxis"
+              value={complianceForm.upiHandle}
+              onChange={(e) => { setComplianceForm({ ...complianceForm, upiHandle: e.target.value }); setComplianceError(''); }}
+              className="w-full rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 px-3 py-2.5 text-sm"
+            />
+          </div>
+          <div>
+            <label className="block text-xs font-semibold mb-1">14-digit FSSAI Licence Number *</label>
+            <input
+              required
+              inputMode="numeric"
+              maxLength={14}
+              pattern="\d{14}"
+              placeholder="Enter 14 digits"
+              value={complianceForm.fssaiOrLicenseRef}
+              onChange={(e) => {
+                setComplianceForm({ ...complianceForm, fssaiOrLicenseRef: e.target.value.replace(/\D/g, '').slice(0, 14) });
+                setComplianceError('');
+              }}
+              className="w-full rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 px-3 py-2.5 text-sm font-mono"
+            />
+          </div>
+          {complianceError && (
+            <div role="alert" className="text-xs font-semibold text-rose-600 dark:text-rose-400">{complianceError}</div>
+          )}
+          <div className="flex gap-2 justify-end pt-1">
+            <Button type="button" variant="outline" onClick={() => setComplianceModalOpen(false)}>Cancel</Button>
+            <Button type="submit" variant="indigo" disabled={savingCompliance}>
+              {savingCompliance ? 'Saving...' : 'Save & Unlock Orders'}
+            </Button>
+          </div>
+        </form>
+      </Modal>
+
+      {/* Logout Confirmation Popup */}
+      <Modal
+        open={logoutConfirmOpen}
+        onClose={() => setLogoutConfirmOpen(false)}
+        title="Logout of Vendor Studio?"
+        subtitle="Are you sure you want to sign out? You can sign back in anytime with your email."
+      >
+        <div className="flex gap-2 justify-end">
+          <Button variant="outline" onClick={() => setLogoutConfirmOpen(false)}>Cancel</Button>
+          <Button
+            variant="danger"
+            onClick={async () => {
+              setLogoutConfirmOpen(false);
+              await handleSignOut();
+            }}
+          >
+            <LogOut className="h-4 w-4" /> Logout
+          </Button>
+        </div>
+      </Modal>
     </div>
   );
 }

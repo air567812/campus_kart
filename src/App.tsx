@@ -10,14 +10,34 @@ const AdminPortal = lazy(() => import('./apps/AdminPortal').then((m) => ({ defau
 const DownloadAppsPage = lazy(() => import('./apps/DownloadAppsPage').then((m) => ({ default: m.DownloadAppsPage })));
 
 function AppRouter() {
-  const { route } = useCampusKart();
+  const { route, navigate, authUser, profile } = useCampusKart();
+
+  const lockedHome =
+    authUser && profile?.role === 'vendor'
+      ? '/vendor'
+      : authUser && profile?.role === 'delivery_partner'
+      ? '/rider'
+      : authUser && (profile?.role === 'super_admin' || profile?.role === 'college_admin')
+      ? '/admin'
+      : null;
+
+  const isHubOrDownloads = route === '/' || route === '' || route.startsWith('/downloads');
+
+  React.useEffect(() => {
+    if (lockedHome && isHubOrDownloads) {
+      window.history.replaceState({}, '', lockedHome);
+      navigate(lockedHome);
+    }
+  }, [lockedHome, isHubOrDownloads, navigate]);
+
+  const effectiveRoute = lockedHome && isHubOrDownloads ? lockedHome : route;
 
   let page = <LandingHub />;
-  if (route.startsWith('/app')) page = <CustomerApp />;
-  else if (route.startsWith('/rider')) page = <RiderApp />;
-  else if (route.startsWith('/vendor')) page = <VendorApp />;
-  else if (route.startsWith('/admin')) page = <AdminPortal />;
-  else if (route.startsWith('/downloads')) page = <DownloadAppsPage />;
+  if (effectiveRoute.startsWith('/app')) page = <CustomerApp />;
+  else if (effectiveRoute.startsWith('/rider')) page = <RiderApp />;
+  else if (effectiveRoute.startsWith('/vendor')) page = <VendorApp />;
+  else if (effectiveRoute.startsWith('/admin')) page = <AdminPortal />;
+  else if (effectiveRoute.startsWith('/downloads')) page = <DownloadAppsPage />;
 
   return (
     <>

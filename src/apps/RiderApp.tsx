@@ -19,13 +19,13 @@ import {
 import { apiRequest } from '../lib/api';
 import { formatINR, formatTimeAgo } from '../lib/format';
 import { useCampusKart } from '../lib/store';
-import { BrandMark, Button, Card, EcosystemNavBar, EmptyState, Modal, StatTile, StatusBadge, ThemeToggle } from '../components/ui';
+import { BrandMark, Button, Card, EmptyState, Modal, StatTile, StatusBadge, ThemeToggle } from '../components/ui';
 import { ContactOtpGate } from '../components/ContactOtpGate';
 import { ComplaintsPanel } from '../components/ComplaintsPanel';
 import type { DispatchRequest, Order, PayoutRecord, RiderProfile } from '../lib/types';
 
 export function RiderApp() {
-  const { authUser, activeCollege, openAuthModal, toast, refreshMe } = useCampusKart();
+  const { authUser, colleges, activeCollege, selectCollege, refreshCatalog, openAuthModal, toast, refreshMe } = useCampusKart();
   const [tab, setTab] = useState<'jobs' | 'wallet' | 'safety'>('jobs');
   const [rider, setRider] = useState<RiderProfile | null>(null);
   const [requests, setRequests] = useState<DispatchRequest[]>([]);
@@ -33,6 +33,7 @@ export function RiderApp() {
   const [completedOrders, setCompletedOrders] = useState<Order[]>([]);
   const [payouts, setPayouts] = useState<PayoutRecord[]>([]);
   const [loading, setLoading] = useState(false);
+  const [loadError, setLoadError] = useState('');
 
   const [otpInputs, setOtpInputs] = useState<Record<string, string>>({});
   const [payoutAmount, setPayoutAmount] = useState('');
@@ -40,31 +41,51 @@ export function RiderApp() {
   const [sosNote, setSosNote] = useState('');
   const [sosSending, setSosSending] = useState(false);
   const inFlightRef = useRef(false);
+  const activeCollegeIdRef = useRef(activeCollege?.id || '');
+  activeCollegeIdRef.current = activeCollege?.id || '';
 
   const loadDashboard = useCallback(async (opts?: { silent?: boolean }) => {
     if (!authUser || inFlightRef.current) return;
     inFlightRef.current = true;
-    if (!opts?.silent) setLoading(true);
+    if (!opts?.silent) {
+      setLoading(true);
+      setLoadError('');
+    }
     try {
+      const qs = activeCollegeIdRef.current ? `?collegeId=${encodeURIComponent(activeCollegeIdRef.current)}` : '';
       const data = await apiRequest<{
         rider: RiderProfile | null;
         requests: DispatchRequest[];
         activeOrders: Order[];
         completedOrders: Order[];
         payouts: PayoutRecord[];
-      }>('/api/rider/dashboard');
+      }>(`/api/rider/dashboard${qs}`);
       setRider(data.rider);
       setRequests(data.requests || []);
       setActiveOrders(data.activeOrders || []);
       setCompletedOrders(data.completedOrders || []);
       setPayouts(data.payouts || []);
     } catch (err: any) {
-      if (!opts?.silent) toast('Could not refresh rider feed', 'error', err?.message);
+      if (!opts?.silent) {
+        const msg = err?.message || 'Could not refresh rider feed.';
+        setLoadError(msg);
+        toast('Could not refresh rider feed', 'error', msg);
+      }
     } finally {
       inFlightRef.current = false;
       if (!opts?.silent) setLoading(false);
     }
   }, [authUser, toast]);
+
+  const handleRefreshAll = useCallback(async () => {
+    await Promise.all([loadDashboard(), refreshCatalog(activeCollegeIdRef.current || undefined)]);
+  }, [loadDashboard, refreshCatalog]);
+
+  const handleCollegeChange = async (collegeId: string) => {
+    activeCollegeIdRef.current = collegeId;
+    await selectCollege(collegeId);
+    await loadDashboard();
+  };
 
   useEffect(() => {
     loadDashboard();
@@ -74,11 +95,13 @@ export function RiderApp() {
     };
     const t = setInterval(tick, 20_000);
     document.addEventListener('visibilitychange', tick);
+    window.addEventListener('ck:refresh', handleRefreshAll);
     return () => {
       clearInterval(t);
       document.removeEventListener('visibilitychange', tick);
+      window.removeEventListener('ck:refresh', handleRefreshAll);
     };
-  }, [authUser, loadDashboard]);
+  }, [authUser, loadDashboard, handleRefreshAll]);
 
   const toggleAvailability = async (patch: Partial<RiderProfile>) => {
     try {
@@ -178,14 +201,28 @@ export function RiderApp() {
   return (
     <div className="min-h-screen bg-slate-50 dark:bg-slate-950 pb-20">
       <header className="sticky top-0 z-40 border-b border-emerald-200/60 dark:border-emerald-900/50 bg-white/90 dark:bg-slate-950/90 backdrop-blur-md">
-        <div className="max-w-7xl mx-auto px-4 sm:px-6 h-16 flex items-center justify-between gap-3">
-          <BrandMark subtitle="Delivery Partner App" />
-          <EcosystemNavBar />
-          <div className="flex items-center gap-2">
+        <div className="max-w-7xl mx-auto px-3 sm:px-6 h-16 flex items-center justify-between gap-2">
+          <div className="flex items-center gap-2.5 min-w-0">
+            <BrandMark size="sm" subtitle="Delivery Partner" />
+            {colleges.length > 0 && (
+              <select
+                aria-label="Select university"
+                value={activeCollege?.id || ''}
+                onChange={(e) => handleCollegeChange(e.target.value)}
+                className="rounded-xl border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-900 px-2.5 py-1.5 text-xs font-bold max-w-[140px] sm:max-w-[200px]"
+              >
+                {colleges.map((c) => (
+                  <option key={c.id} value={c.id}>{c.shortName}</option>
+                ))}
+              </select>
+            )}
+          </div>
+          <div className="flex items-center gap-1.5 sm:gap-2 shrink-0">
             <ThemeToggle />
             {authUser && (
-              <Button size="sm" variant="outline" onClick={() => loadDashboard()} disabled={loading}>
+              <Button size="sm" variant="outline" onClick={handleRefreshAll} disabled={loading} aria-label="Refresh">
                 <RefreshCw className={`h-3.5 w-3.5 ${loading ? 'animate-spin' : ''}`} />
+                <span className="hidden sm:inline">{loading ? 'Syncing' : 'Refresh'}</span>
               </Button>
             )}
             {!authUser && (
@@ -203,6 +240,14 @@ export function RiderApp() {
         subtitle="Sign in and verify both your Email ID and Phone Number via OTP to accept deliveries, track earnings, and raise complaints."
       >
       <main className="max-w-6xl mx-auto px-4 sm:px-6 pt-6 space-y-6">
+        {loadError && (
+          <div className="rounded-2xl border border-rose-300 dark:border-rose-700 bg-rose-50 dark:bg-rose-950/60 px-4 py-2.5 flex items-center justify-between gap-3 text-xs text-rose-800 dark:text-rose-200">
+            <span>{loadError}</span>
+            <Button size="sm" variant="danger" onClick={handleRefreshAll}>
+              <RefreshCw className="h-3 w-3" /> Retry
+            </Button>
+          </div>
+        )}
         {!authUser ? (
           <Card className="p-8 sm:p-10 bg-gradient-to-br from-emerald-900 to-teal-950 text-white border-0 overflow-hidden relative">
             <div className="max-w-xl space-y-4">

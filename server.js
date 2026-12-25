@@ -134,7 +134,7 @@ app.use(
     credentials: true,
   })
 );
-app.use(express.json({ limit: '5mb' }));
+app.use(express.json({ limit: '12mb' }));
 
 // Simple sliding-window rate limiter
 const rateBuckets = new Map();
@@ -351,6 +351,27 @@ async function ensureSeeded() {
     }
     if (vUpdates > 0) await vBatch.commit();
 
+    // Ensure Parul stationery vendor name has no "Print" label and seed 2 non-veg demo items for veg/non-veg filtering
+    const statRef = db.collection('vendors').doc('v-pu-stat');
+    const statSnap = await statRef.get();
+    if (statSnap.exists && /print/i.test(statSnap.data().name || '')) {
+      await statRef.update({ name: 'Campus Stationery Hub', updatedAt: nowIso() });
+    }
+    const nvIds = ['p-pu-nv-1', 'p-pu-nv-2'];
+    const nvSnaps = await db.getAll(...nvIds.map((nid) => db.collection('products').doc(nid)));
+    const nvBatch = db.batch();
+    let nvAdds = 0;
+    for (const s of nvSnaps) {
+      if (!s.exists) {
+        const seedItem = SEED_PRODUCTS.find((p) => p.id === s.id);
+        if (seedItem) {
+          nvBatch.set(s.ref, { ...seedItem, createdAt: nowIso(), updatedAt: nowIso() });
+          nvAdds += 1;
+        }
+      }
+    }
+    if (nvAdds > 0) await nvBatch.commit();
+
     // Ensure global moneySplitConfig exists
     const cfgRef = db.collection('platformConfig').doc('global');
     const cfgSnap = await cfgRef.get();
@@ -477,6 +498,86 @@ function assertTenant(profile, collegeId) {
   if (!profile) return false;
   if (isSuperAdmin(profile)) return true;
   return Boolean(collegeId && profile.collegeId === collegeId);
+}
+
+const UPI_REGEX = /^[a-zA-Z0-9._-]{2,256}@[a-zA-Z]{2,64}$/;
+const FSSAI_REGEX = /^\d{14}$/;
+
+function isValidUpiHandle(upi = '') {
+  return UPI_REGEX.test(String(upi || '').trim());
+}
+
+function isValidFssaiNumber(fssai = '') {
+  return FSSAI_REGEX.test(String(fssai || '').trim().replace(/\s+/g, ''));
+}
+
+function maskUpi(upi = '') {
+  const s = String(upi || '').trim();
+  const [name, bank] = s.split('@');
+  if (!name || !bank) return '';
+  if (name.length <= 3) return `${name[0] || '*'}**@${bank}`;
+  return `${name.slice(0, 2)}${'*'.repeat(Math.min(5, name.length - 3))}${name.slice(-1)}@${bank}`;
+}
+
+function maskFssai(fssai = '') {
+  const clean = String(fssai || '').replace(/\D/g, '');
+  if (clean.length < 6) return '';
+  return `${clean.slice(0, 2)}********${clean.slice(-4)}`;
+}
+
+function buildVendorCompliance(secretData) {
+  const upi = String(secretData?.upiHandle || '').trim();
+  const fssai = String(secretData?.fssaiOrLicenseRef || '').trim().replace(/\s+/g, '');
+  const hasUpi = isValidUpiHandle(upi);
+  const hasFssai = isValidFssaiNumber(fssai);
+  return {
+    hasUpi,
+    hasFssai,
+    ready: hasUpi && hasFssai,
+    upiHandleMasked: hasUpi ? maskUpi(upi) : '',
+    fssaiMasked: hasFssai ? maskFssai(fssai) : '',
+  };
+}
+
+function isUniversityEmailAllowed(email = '', college = null) {
+  const cleanEmail = String(email || '').trim().toLowerCase();
+  const emailDomain = cleanEmail.split('@')[1] || '';
+  if (!emailDomain) return false;
+  const domains = Array.isArray(college?.emailDomains)
+    ? college.emailDomains.map((d) => String(d || '').trim().toLowerCase().replace(/^@/, '')).filter(Boolean)
+    : [];
+  if (domains.length === 0) return false;
+  return domains.some((d) => emailDomain === d || emailDomain.endsWith(`.${d}`));
+}
+
+function checkCustomerUniversityEmail(authUser, profile, college) {
+  if (isSuperAdmin(profile) || isCollegeAdminOf(profile, college?.id)) {
+    return { allowed: true };
+  }
+  const email = String(authUser?.email || '').trim().toLowerCase();
+  const domains = (college?.emailDomains || []).map((d) => `@${String(d || '').replace(/^@/, '')}`).join(', ') || '@college.ac.in';
+  if (!email) {
+    return {
+      allowed: false,
+      code: 'EMAIL_REQUIRED',
+      error: `Sign in with a verified ${college?.name || 'university'} email (${domains}) to continue.`,
+    };
+  }
+  if (!isUniversityEmailAllowed(email, college)) {
+    return {
+      allowed: false,
+      code: 'DOMAIN_NOT_ALLOWED',
+      error: `Only ${college?.name || 'university'} email addresses (${domains}) can sign in as a customer. You signed in with ${email}.`,
+    };
+  }
+  if (authUser?.email_verified !== true) {
+    return {
+      allowed: false,
+      code: 'EMAIL_NOT_VERIFIED',
+      error: `Please verify your ${college?.name || 'university'} email address (${email}) via the verification link in your inbox or Google Sign-In before continuing.`,
+    };
+  }
+  return { allowed: true };
 }
 
 // Compute unit price respecting faculty/student role and product discount
@@ -879,11 +980,22 @@ app.get('/api/colleges/:id/bootstrap', async (req, res) => {
     db.collection('coupons').where('collegeId', '==', collegeId).where('isActive', '==', true).get(),
   ]);
   if (!cSnap.exists) return res.status(404).json({ error: 'College not found.' });
+  const productsList = prodSnap.docs.map((d) => d.data());
+  const nonVegVendorIds = new Set(
+    productsList.filter((p) => p.isVeg === false).map((p) => p.vendorId)
+  );
+  const vendorsList = vendSnap.docs.map((d) => {
+    const v = d.data();
+    const isPureVeg = typeof v.isPureVeg === 'boolean'
+      ? v.isPureVeg && !nonVegVendorIds.has(v.id)
+      : !nonVegVendorIds.has(v.id);
+    return { ...v, isPureVeg };
+  });
   const payload = {
     college: cSnap.data(),
     locations: locs.filter((l) => l.isActive !== false),
-    vendors: vendSnap.docs.map((d) => d.data()),
-    products: prodSnap.docs.map((d) => d.data()),
+    vendors: vendorsList,
+    products: productsList,
     coupons: cpnSnap.docs.map((d) => d.data()),
   };
   cacheSet(cacheKey, payload, 30_000);
@@ -1447,14 +1559,21 @@ app.post('/api/auth/onboard', requireAuth, async (req, res) => {
     }
   }
 
-  // Check institutional email domain match (informational flag — never bypasses admin approval!)
-  const emailDomain = email.split('@')[1] || '';
-  const domainMatches = (college.emailDomains || []).some(
-    (d) => emailDomain === d.toLowerCase() || emailDomain.endsWith(`.${d.toLowerCase()}`)
-  );
+  // Check institutional email domain match & STRICTLY enforce for customers (student / faculty)
+  const domainMatches = isUniversityEmailAllowed(email, college);
+  if (['student', 'faculty'].includes(requestedRole)) {
+    const check = checkCustomerUniversityEmail(req.authUser, req.profile, college);
+    if (!check.allowed) {
+      return res.status(403).json({
+        error: check.error,
+        code: check.code,
+        allowedDomains: college.emailDomains || [],
+      });
+    }
+  }
 
   // Role access rule:
-  // - Customers (student / faculty) get access immediately on first authenticated sign-in.
+  // - Customers (student / faculty) get access immediately once verified university email passes.
   // - Delivery partners and vendors stay pending until approved by the college administrator.
   // - Admin roles can only be assigned by the Super Admin.
   const verificationStatus = ['student', 'faculty'].includes(requestedRole) ? 'verified' : 'pending';
@@ -1462,7 +1581,7 @@ app.post('/api/auth/onboard', requireAuth, async (req, res) => {
     uid,
     email,
     displayName: fullName,
-    photoURL: req.authUser.picture || req.profile?.photoURL || '',
+    photoURL: req.profile?.photoURL || req.authUser.picture || '',
     collegeId,
     role: requestedRole,
     collegeIdNumber: collegeIdNumber || 'PENDING',
@@ -1525,8 +1644,104 @@ app.post('/api/auth/onboard', requireAuth, async (req, res) => {
   res.status(201).json({
     profile,
     domainMatched: domainMatches,
-    message: 'Account submitted for college administrator verification.',
+    message: ['student', 'faculty'].includes(requestedRole)
+      ? `Welcome to ${college.name}! Your university email is verified.`
+      : 'Account submitted for college administrator verification.',
   });
+});
+
+// Persist selected university for Customer, Vendor Studio, or Rider
+app.put('/api/me/college', requireAuth, async (req, res) => {
+  await ensureSeeded();
+  const uid = req.authUser.uid;
+  const collegeId = safeStr(req.body.collegeId, 64);
+  if (!collegeId) return res.status(400).json({ error: 'Select a valid university.' });
+
+  const cSnap = await db.collection('colleges').doc(collegeId).get();
+  if (!cSnap.exists) return res.status(404).json({ error: 'Selected university not found.' });
+  const college = cSnap.data();
+
+  // Enforce university email domain if caller is a student/faculty customer
+  const role = req.profile?.role;
+  if (role === 'student' || role === 'faculty') {
+    const check = checkCustomerUniversityEmail(req.authUser, req.profile, college);
+    if (!check.allowed) {
+      return res.status(403).json({
+        error: check.error,
+        code: check.code,
+        allowedDomains: college.emailDomains || [],
+      });
+    }
+  }
+
+  const ts = nowIso();
+  await db.collection('userProfiles').doc(uid).set(
+    {
+      uid,
+      email: (req.authUser.email || '').toLowerCase(),
+      displayName: req.profile?.displayName || req.authUser.name || (req.authUser.email || '').split('@')[0],
+      collegeId,
+      role: req.profile?.role || safeStr(req.body.preferredRole, 30) || 'student',
+      updatedAt: ts,
+    },
+    { merge: true }
+  );
+
+  // If user has a rider profile, switch the rider's campus & go offline safely
+  const rRef = db.collection('riders').doc(uid);
+  const rSnap = await rRef.get();
+  if (rSnap.exists && rSnap.data().collegeId !== collegeId) {
+    const firstZone = college.deliveryZones?.[0] || 'Central Campus';
+    await rRef.update({
+      collegeId,
+      currentZone: firstZone,
+      homeZone: firstZone,
+      isOnline: false,
+      isPaused: false,
+      updatedAt: ts,
+    });
+  }
+
+  res.json({ ok: true, collegeId, college });
+});
+
+// Update user profile name and profile picture (data URL or https URL)
+app.put('/api/me/profile', requireAuth, async (req, res) => {
+  const uid = req.authUser.uid;
+  const displayName = safeStr(req.body.displayName ?? req.profile?.displayName ?? req.authUser.name, 120);
+  if (!displayName) return res.status(400).json({ error: 'Display name cannot be empty.' });
+
+  const updates = {
+    displayName,
+    updatedAt: nowIso(),
+  };
+
+  if (typeof req.body.photoURL === 'string') {
+    const photo = req.body.photoURL.trim();
+    if (photo === '') {
+      updates.photoURL = '';
+    } else if (/^data:image\/(jpeg|jpg|png|webp|gif);base64,/i.test(photo)) {
+      if (photo.length > 600_000) {
+        return res.status(400).json({ error: 'Profile picture is too large. Please pick an image under 400 KB.' });
+      }
+      updates.photoURL = photo;
+    } else if (/^https:\/\//i.test(photo) && photo.length <= 1000) {
+      updates.photoURL = photo;
+    } else {
+      return res.status(400).json({ error: 'Invalid profile image format. Use JPG, PNG, or WebP.' });
+    }
+  }
+
+  await db.collection('userProfiles').doc(uid).set(
+    {
+      uid,
+      email: (req.authUser.email || '').toLowerCase(),
+      ...updates,
+    },
+    { merge: true }
+  );
+  const nextSnap = await db.collection('userProfiles').doc(uid).get();
+  res.json({ ok: true, profile: nextSnap.data() });
 });
 
 app.put('/api/me/addresses', requireAuth, async (req, res) => {
@@ -1590,6 +1805,10 @@ app.post('/api/orders/quote', requireAuth, async (req, res) => {
       db.collection('vendors').doc(vendorId).get(),
     ]);
     if (!cSnap.exists) return res.status(404).json({ error: 'College not found.' });
+    const domainCheck = checkCustomerUniversityEmail(req.authUser, req.profile, cSnap.data());
+    if (!domainCheck.allowed) {
+      return res.status(403).json({ error: domainCheck.error, code: domainCheck.code });
+    }
     if (!vSnap.exists) return res.status(404).json({ error: 'Vendor not found.' });
     if (vSnap.data().collegeId !== collegeId) {
       return res.status(403).json({ error: 'Vendor does not belong to your college.', code: 'TENANT_VIOLATION' });
@@ -1622,6 +1841,12 @@ app.post('/api/orders', requireAuth, requireOtpVerified, async (req, res) => {
     const collegeId = isSuperAdmin(req.profile) && req.body.collegeId
       ? safeStr(req.body.collegeId, 64)
       : req.profile.collegeId;
+    const preColSnap = await db.collection('colleges').doc(collegeId).get();
+    if (!preColSnap.exists) return res.status(404).json({ error: 'College not found.' });
+    const domainCheck = checkCustomerUniversityEmail(req.authUser, req.profile, preColSnap.data());
+    if (!domainCheck.allowed) {
+      return res.status(403).json({ error: domainCheck.error, code: domainCheck.code });
+    }
 
     const idempotencyKey = safeStr(req.body.idempotencyKey, 100);
     if (idempotencyKey) {
@@ -1958,6 +2183,15 @@ app.post('/api/vendor/register', requireAuth, requireOtpVerified, async (req, re
     beverages: '/images/beverages.jpg',
   };
 
+  const upiHandle = safeStr(req.body.upiHandle, 100);
+  const fssaiClean = safeStr(req.body.fssaiOrLicenseRef, 80).replace(/\s+/g, '');
+  if (!isValidUpiHandle(upiHandle)) {
+    return res.status(400).json({ error: 'A valid UPI handle for payouts is required (e.g. yourshop@upi or name@okaxis).', field: 'upiHandle' });
+  }
+  if (!isValidFssaiNumber(fssaiClean)) {
+    return res.status(400).json({ error: 'A valid 14-digit FSSAI licence number is required.', field: 'fssaiOrLicenseRef' });
+  }
+
   const vendorId = genId('v');
   const ts = nowIso();
   const vendor = {
@@ -1991,11 +2225,11 @@ app.post('/api/vendor/register', requireAuth, requireOtpVerified, async (req, re
   batch.set(db.collection('vendorSecrets').doc(vendorId), {
     vendorId,
     collegeId,
-    upiHandle: safeStr(req.body.upiHandle, 100),
+    upiHandle,
     bankAccountName: safeStr(req.body.bankAccountName, 120),
     bankAccountLast4: safeStr(req.body.bankAccountLast4, 10),
     ifscCode: safeStr(req.body.ifscCode, 20),
-    fssaiOrLicenseRef: safeStr(req.body.fssaiOrLicenseRef, 80),
+    fssaiOrLicenseRef: fssaiClean,
     updatedAt: ts,
   });
   await batch.commit();
@@ -2027,19 +2261,27 @@ app.post('/api/vendor/register', requireAuth, requireOtpVerified, async (req, re
     action: 'VENDOR_REGISTERED',
     resourceType: 'vendor',
     resourceId: vendorId,
-    details: `${name} (${category}) awaiting college approval`,
+    details: `${name} (${category}) awaiting college approval (UPI+FSSAI provided)`,
   });
 
-  res.status(201).json({ vendor, message: 'Vendor application submitted for college admin approval.' });
+  res.status(201).json({
+    vendor: { ...vendor, compliance: buildVendorCompliance({ upiHandle, fssaiOrLicenseRef: fssaiClean }) },
+    message: 'Vendor application submitted for college admin approval.',
+  });
 });
 
 app.get('/api/vendor/dashboard', requireAuth, async (req, res) => {
   const uid = req.authUser.uid;
   const requestedVendorId = safeStr(req.query.vendorId, 64);
+  const requestedCollegeId = safeStr(req.query.collegeId, 64);
   const ownedSnap = await db.collection('vendors').where('ownerId', '==', uid).get();
-  let vendors = ownedSnap.docs
+  const allOwned = ownedSnap.docs
     .map((d) => d.data())
     .sort((a, b) => (b.createdAt || '').localeCompare(a.createdAt || ''));
+
+  let vendors = requestedCollegeId
+    ? allOwned.filter((v) => v.collegeId === requestedCollegeId)
+    : allOwned;
 
   let vendor = requestedVendorId
     ? vendors.find((v) => v.id === requestedVendorId) || null
@@ -2052,13 +2294,27 @@ app.get('/api/vendor/dashboard', requireAuth, async (req, res) => {
       if (!vendors.some((x) => x.id === vendor.id)) vendors = [vendor, ...vendors];
     }
   }
-  if (!vendor) return res.json({ vendor: null, vendors: [], products: [], orders: [], payouts: [], analytics: null });
+  if (!vendor) {
+    return res.json({
+      vendor: null,
+      vendors,
+      allVendorsCount: allOwned.length,
+      products: [],
+      orders: [],
+      payouts: [],
+      analytics: null,
+      compliance: null,
+    });
+  }
 
-  const [prodSnap, ordSnap, paySnap] = await Promise.all([
+  const [prodSnap, ordSnap, paySnap, secSnap] = await Promise.all([
     db.collection('products').where('vendorId', '==', vendor.id).get(),
     db.collection('orders').where('vendorId', '==', vendor.id).get(),
     db.collection('payouts').where('partyId', '==', uid).get(),
+    db.collection('vendorSecrets').doc(vendor.id).get(),
   ]);
+
+  const compliance = buildVendorCompliance(secSnap.exists ? secSnap.data() : null);
 
   const products = prodSnap.docs.map((d) => d.data());
   const rawOrders = ordSnap.docs
@@ -2107,8 +2363,10 @@ app.get('/api/vendor/dashboard', requireAuth, async (req, res) => {
   }
 
   res.json({
-    vendor,
+    vendor: { ...vendor, compliance },
     vendors,
+    allVendorsCount: allOwned.length,
+    compliance,
     products,
     orders,
     payouts: paySnap.docs.map((d) => d.data()),
@@ -2127,6 +2385,43 @@ app.get('/api/vendor/dashboard', requireAuth, async (req, res) => {
       peakHours: hourly,
     },
   });
+});
+
+app.put('/api/vendor/compliance', requireAuth, async (req, res) => {
+  const vendorId = safeStr(req.body.vendorId, 64);
+  const vSnap = await db.collection('vendors').doc(vendorId).get();
+  if (!vSnap.exists) return res.status(404).json({ error: 'Vendor not found.' });
+  const vendor = vSnap.data();
+  if (vendor.ownerId !== req.authUser.uid && !isCollegeAdminOf(req.profile, vendor.collegeId)) {
+    return res.status(403).json({ error: 'Not authorized to update compliance details for this shop.' });
+  }
+  const upiHandle = safeStr(req.body.upiHandle, 100);
+  const fssaiClean = safeStr(req.body.fssaiOrLicenseRef, 80).replace(/\s+/g, '');
+  if (!isValidUpiHandle(upiHandle)) {
+    return res.status(400).json({ error: 'Enter a valid UPI handle for payouts (e.g. yourshop@upi).', field: 'upiHandle' });
+  }
+  if (!isValidFssaiNumber(fssaiClean)) {
+    return res.status(400).json({ error: 'Enter a valid 14-digit FSSAI licence number.', field: 'fssaiOrLicenseRef' });
+  }
+  await db.collection('vendorSecrets').doc(vendorId).set(
+    {
+      vendorId,
+      collegeId: vendor.collegeId,
+      upiHandle,
+      fssaiOrLicenseRef: fssaiClean,
+      updatedAt: nowIso(),
+    },
+    { merge: true }
+  );
+  await writeAudit({
+    collegeId: vendor.collegeId,
+    actor: { uid: req.authUser.uid, email: req.authUser.email, role: req.profile?.role || 'vendor' },
+    action: 'VENDOR_COMPLIANCE_UPDATED',
+    resourceType: 'vendor',
+    resourceId: vendorId,
+    details: 'Updated payout UPI handle and 14-digit FSSAI licence number',
+  });
+  res.json({ ok: true, compliance: buildVendorCompliance({ upiHandle, fssaiOrLicenseRef: fssaiClean }) });
 });
 
 app.put('/api/vendor/store', requireAuth, async (req, res) => {
@@ -2154,44 +2449,90 @@ function parseMenuOcrText(rawText = '') {
     .map((l) => l.replace(/\s+/g, ' ').trim())
     .filter((l) => l.length >= 3);
 
-  const nonVegRe = /\b(chicken|mutton|fish|egg|eggs|prawn|prawns|meat|keema|pepperoni|bacon|ham|beef|pork|non[- ]?veg)\b/i;
-  const headingRe = /^(starters?|appetizers?|mains?|main course|biryani|rice|noodles|chinese|rolls?|wraps?|sandwiches?|burgers?|pizza|snacks?|beverages?|drinks?|shakes?|coffee|tea|chai|desserts?|sweets?|breakfast|thali|combos?|grocery|essentials|stationery|sides?)$/i;
-  const priceLineRe = /^(.{2,65}?)\s*(?:[-:–—.|]+|\s)\s*(?:₹|rs\.?|inr)?\s*(\d{2,4})(?:\s*\/-|\s*\.00)?\s*$/i;
+  const nonVegRe = /\b(chicken|mutton|fish|egg|eggs|prawn|prawns|meat|keema|pepperoni|bacon|ham|beef|pork|non[- ]?veg|tikka chicken|tandoori chicken|butter chicken|biryani chicken)\b/i;
+  const vegHintRe = /\b(paneer|veg|vegetable|aloo|gobi|dal|chole|rajma|masala dosa|idli|vada|samosa|poha|upma|cheese|margherita|mushroom|corn)\b/i;
+  const headingRe = /^(starters?|appetizers?|mains?|main course|biryani|rice|noodles|chinese|rolls?|wraps?|sandwiches?|burgers?|pizza|snacks?|beverages?|drinks?|shakes?|coffee|tea|chai|desserts?|sweets?|breakfast|thali|combos?|grocery|essentials|stationery|sides?|soups?|breads?|roti|paratha|south indian|north indian|fast food)$/i;
+
+  // Match wide range of printed Indian menu formats:
+  // "Paneer Tikka - 160", "Veg Momos ₹90/-", "Cold Coffee Rs. 85.00", "Masala Chai 25", "1. Samosa ... Rs 20"
+  const pricePatterns = [
+    /^(.{2,70}?)\s*(?:[-:–—.=|]+|\s{1,})\s*(?:₹|rs\.?|inr|f)?\s*([0-9OoSs]{1,4})(?:\s*\/\s*-|\s*\.\s*00)?\s*$/i,
+    /^(.{2,70}?)\s+(?:₹|rs\.?|inr)\s*([0-9OoSs]{1,4})\b/i,
+  ];
 
   let currentCategory = 'Specials';
   const items = [];
   const seen = new Set();
 
-  for (const line of lines) {
-    const cleaned = line.replace(/[|•·▪︎*]+/g, ' ').trim();
+  for (const rawLine of lines) {
+    const cleaned = rawLine
+      .replace(/[|•·▪︎*]+/g, ' ')
+      .replace(/\s*\((?:v|veg)\)\s*/gi, ' [VEG] ')
+      .replace(/\s*\((?:nv|non[- ]?veg)\)\s*/gi, ' [NONVEG] ')
+      .trim();
     if (!cleaned) continue;
-    const headingClean = cleaned.replace(/[:\-–—]/g, '').trim();
-    if (headingClean.length <= 24 && headingRe.test(headingClean)) {
+
+    const headingClean = cleaned.replace(/[:\-–—]/g, '').replace(/\[(?:NON)?VEG\]/g, '').trim();
+    if (headingClean.length <= 28 && headingRe.test(headingClean)) {
       currentCategory = headingClean.replace(/\b\w/g, (c) => c.toUpperCase());
       continue;
     }
-    const m = cleaned.match(priceLineRe);
-    if (!m) continue;
-    const name = m[1].replace(/[.\-–—:]+$/g, '').replace(/^\d+[.)]\s*/, '').trim();
-    const price = Number(m[2]);
-    if (name.length < 2 || !Number.isFinite(price) || price < 5 || price > 9999) continue;
+
+    let match = null;
+    for (const re of pricePatterns) {
+      match = cleaned.match(re);
+      if (match) break;
+    }
+    if (!match) continue;
+
+    const isExplicitNonVeg = /\[NONVEG\]/i.test(cleaned);
+    const isExplicitVeg = /\[VEG\]/i.test(cleaned);
+
+    const name = match[1]
+      .replace(/\[(?:NON)?VEG\]/gi, '')
+      .replace(/[.\-–—:=]+$/g, '')
+      .replace(/^\d+[.)]\s*/, '')
+      .replace(/\s+/g, ' ')
+      .trim();
+
+    // Fix common OCR digit confusions in price token
+    const rawDigits = String(match[2] || '')
+      .replace(/[Oo]/g, '0')
+      .replace(/[Ss]/g, '5');
+    const price = Number(rawDigits);
+
+    if (name.length < 2 || /[0-9]{5,}/.test(name)) continue;
+    if (/^(gst|tax|total|subtotal|phone|call|mob|whatsapp|address|menu|open|hours|fssai|upi|table|page|no\.)$/i.test(name)) continue;
+    if (!Number.isFinite(price) || price < 5 || price > 9999) continue;
+
     const key = name.toLowerCase();
     if (seen.has(key)) continue;
     seen.add(key);
 
     let category = currentCategory;
-    if (/coffee|tea|chai|lassi|shake|juice|soda|cola|mojito|drink/i.test(name)) category = 'Beverages';
-    else if (/biryani|pulao|thali|rice|paneer|dal|curry/i.test(name)) category = 'Meals & Biryani';
-    else if (/momo|fries|sandwich|burger|maggi|wrap|roll|puff|samosa/i.test(name)) category = 'Snacks';
+    if (/coffee|tea|chai|lassi|shake|juice|soda|cola|mojito|drink|smoothie|lemonade/i.test(name)) category = 'Beverages';
+    else if (/biryani|pulao|thali|rice|paneer|dal|curry|masala|kadai|korma|roti|naan|paratha/i.test(name)) category = 'Meals & Biryani';
+    else if (/momo|fries|sandwich|burger|maggi|wrap|roll|puff|samosa|vada|pav|pizza|pasta|noodle|manchurian/i.test(name)) category = 'Snacks';
+    else if (/cake|pastry|brownie|cookie|muffin|donut|ice cream|gulab jamun|dessert/i.test(name)) category = 'Bakery & Desserts';
     else if (/notebook|pen|pencil|calc|highlighter|marker|diary|scale/i.test(name)) category = 'Stationery';
+
+    const isVeg = isExplicitNonVeg
+      ? false
+      : isExplicitVeg
+      ? true
+      : nonVegRe.test(name)
+      ? false
+      : vegHintRe.test(name)
+      ? true
+      : true;
 
     items.push({
       name: name.slice(0, 100),
       category,
       description: `Freshly added from uploaded menu (${category}).`,
-      price,
+      price: Math.round(price),
       facultyPrice: Math.max(5, Math.round(price * 0.92)),
-      isVeg: !nonVegRe.test(name),
+      isVeg,
       prepTimeMins: category === 'Beverages' ? 8 : 15,
     });
     if (items.length >= 40) break;
@@ -2208,12 +2549,22 @@ app.post('/api/vendor/menu-from-image', requireAuth, async (req, res) => {
     return res.status(403).json({ error: 'Not authorized to scan menu for this vendor.' });
   }
 
-  const imageBase64 = String(req.body.imageBase64 || '').replace(/^data:image\/[a-zA-Z0-9+.-]+;base64,/, '');
-  const mimeType = safeStr(req.body.mimeType || 'image/jpeg', 40);
+  const rawImage = String(req.body.imageBase64 || '');
+  const imageBase64 = rawImage.replace(/^data:image\/[a-zA-Z0-9+.-]+;base64,/, '');
+  const mimeMatch = rawImage.match(/^data:(image\/[a-zA-Z0-9+.-]+);base64,/i);
+  const mimeType = safeStr(mimeMatch?.[1] || req.body.mimeType || 'image/jpeg', 40);
   const ocrText = String(req.body.ocrText || '').slice(0, 15000);
 
-  // Use Gemini 2.5 Flash Vision when GEMINI_API_KEY is configured
+  if (imageBase64.length === 0 && ocrText.trim().length === 0) {
+    return res.status(400).json({ error: 'Upload a menu photo or paste menu text to scan.' });
+  }
+  if (imageBase64.length > 9_000_000) {
+    return res.status(413).json({ error: 'Image is too large even after compression. Please choose a smaller photo (< 6 MB).' });
+  }
+
+  // Use Gemini 2.5 Flash Vision when GEMINI_API_KEY is configured (strictly backend-only!)
   const geminiKey = process.env.GEMINI_API_KEY || process.env.GOOGLE_API_KEY || '';
+  let geminiError = '';
   if (geminiKey && imageBase64.length > 100) {
     try {
       const apiRes = await fetch(
@@ -2239,7 +2590,7 @@ app.post('/api/vendor/menu-from-image', requireAuth, async (req, res) => {
       if (apiRes.ok) {
         const payload = await apiRes.json();
         const raw = payload?.candidates?.[0]?.content?.parts?.[0]?.text || '[]';
-        const parsed = JSON.parse(raw);
+        const parsed = JSON.parse(raw.replace(/^```json\s*/i, '').replace(/```\s*$/i, '').trim());
         if (Array.isArray(parsed)) {
           const items = parsed
             .slice(0, 40)
@@ -2253,10 +2604,15 @@ app.post('/api/vendor/menu-from-image', requireAuth, async (req, res) => {
               isVeg: x.isVeg !== false,
               prepTimeMins: Math.round(safeNum(x.prepTimeMins, 2, 90, 15)),
             }));
-          return res.json({ engine: 'gemini-vision', items });
+          return res.json({ engine: 'gemini-vision', geminiConfigured: true, items });
         }
+        geminiError = 'AI returned an unexpected format.';
+      } else {
+        geminiError = `AI Vision returned HTTP ${apiRes.status}. Falling back to OCR parser.`;
+        console.error('Gemini Vision HTTP error:', apiRes.status);
       }
     } catch (err) {
+      geminiError = `AI Vision unavailable (${err.message}). Falling back to OCR parser.`;
       console.error('Gemini Vision menu parse fallback:', err.message);
     }
   }
@@ -2266,6 +2622,7 @@ app.post('/api/vendor/menu-from-image', requireAuth, async (req, res) => {
   return res.json({
     engine: 'ocr-parser',
     geminiConfigured: Boolean(geminiKey),
+    warning: geminiError || (!geminiKey ? 'Using built-in OCR scanner. Add GEMINI_API_KEY on Cloud Run for AI Vision accuracy on handwritten/stylized menus.' : ''),
     items,
   });
 });
@@ -2432,6 +2789,16 @@ app.post('/api/vendor/orders/:id/action', requireAuth, async (req, res) => {
   const ts = nowIso();
   if (action === 'accept') {
     if (order.status !== 'placed') return res.status(400).json({ error: 'Order is no longer awaiting acceptance.' });
+    // Enforce payout UPI + 14-digit FSSAI compliance before accepting new orders
+    const vSecSnap = await db.collection('vendorSecrets').doc(order.vendorId).get();
+    const compliance = buildVendorCompliance(vSecSnap.exists ? vSecSnap.data() : null);
+    if (!compliance.ready) {
+      return res.status(400).json({
+        error: 'Complete your UPI handle and 14-digit FSSAI licence number in Vendor Studio before accepting new orders.',
+        code: 'COMPLIANCE_REQUIRED',
+        compliance,
+      });
+    }
     await snap.ref.update({
       status: 'accepted',
       statusHistory: FieldValue.arrayUnion({ status: 'accepted', at: ts, byRole: 'vendor', note: 'Accepted by vendor' }),
@@ -2551,13 +2918,16 @@ app.get('/api/rider/dashboard', requireAuth, async (req, res) => {
     db.collection('payouts').where('partyId', '==', uid).get(),
   ]);
   const rider = rSnap.exists ? rSnap.data() : null;
+  const scopedCollegeId = safeStr(req.query.collegeId, 64) || rider?.collegeId || req.profile?.collegeId || '';
   const now = Date.now();
   const requests = dspSnap.docs
     .map((d) => d.data())
     .filter((r) => new Date(r.expiresAt).getTime() > now)
+    .filter((r) => !scopedCollegeId || r.collegeId === scopedCollegeId)
     .sort((a, b) => (b.createdAt || '').localeCompare(a.createdAt || ''));
   const orders = ordSnap.docs
     .map((d) => sanitizeOrderForCaller(d.data(), req.profile))
+    .filter((o) => !scopedCollegeId || o.collegeId === scopedCollegeId)
     .sort((a, b) => (b.createdAt || '').localeCompare(a.createdAt || ''));
   res.json({
     rider,

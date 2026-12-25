@@ -128,7 +128,21 @@ export function ThemeToggle() {
 }
 
 export function EcosystemNavBar() {
-  const { route, navigate } = useCampusKart();
+  const { route, navigate, profile } = useCampusKart();
+  const isLockedRole =
+    profile?.role === 'vendor' ||
+    profile?.role === 'delivery_partner' ||
+    profile?.role === 'super_admin' ||
+    profile?.role === 'college_admin';
+  // Never show CampusKart Hub or cross-app switcher inside Vendor Studio, Rider, or Admin Portal
+  if (
+    route.startsWith('/vendor') ||
+    route.startsWith('/rider') ||
+    route.startsWith('/admin') ||
+    isLockedRole
+  ) {
+    return null;
+  }
   const links = [
     { path: '/', label: 'Hub', icon: Home },
     { path: '/app', label: 'Customer', icon: ShoppingBag },

@@ -21,7 +21,7 @@ import { apiRequest } from '../lib/api';
 import { signOutUser } from '../lib/firebase';
 import { formatINR, formatTimeAgo } from '../lib/format';
 import { useCampusKart } from '../lib/store';
-import { BrandMark, Button, Card, EcosystemNavBar, EmptyState, Modal, StatTile, StatusBadge, ThemeToggle } from '../components/ui';
+import { BrandMark, Button, Card, EmptyState, Modal, StatTile, StatusBadge, ThemeToggle } from '../components/ui';
 import { ContactOtpGate } from '../components/ContactOtpGate';
 import { CampusGpsPinManager, MoneySplitConfigEditor } from '../components/CampusGpsAndSplitTools';
 import type { AuditLog, CampusLocation, College, Coupon, MoneySplitConfig, Order, PayoutRecord, RiderProfile, SupportTicket, UserProfile, Vendor } from '../lib/types';
@@ -255,12 +255,20 @@ export function AdminPortal() {
       <header className="sticky top-0 z-40 border-b border-slate-200 dark:border-slate-800 bg-white/90 dark:bg-slate-950/90 backdrop-blur-md">
         <div className="max-w-7xl mx-auto px-3 sm:px-6 h-16 flex items-center justify-between gap-2">
           <BrandMark size="sm" subtitle={data?.scope === 'super_admin' ? (filterCollegeId ? 'College Admin View' : 'Super & College Admin') : 'College Admin'} />
-          <EcosystemNavBar />
           <div className="flex items-center gap-1.5 sm:gap-2 shrink-0">
             <ThemeToggle />
             {authUser && (
-              <Button size="sm" variant="outline" onClick={loadOverview} disabled={loading} aria-label="Refresh">
+              <Button
+                size="sm"
+                variant="outline"
+                onClick={async () => {
+                  await Promise.all([loadOverview(), refreshCatalog(filterCollegeId || undefined)]);
+                }}
+                disabled={loading}
+                aria-label="Refresh"
+              >
                 <RefreshCw className={`h-3.5 w-3.5 ${loading ? 'animate-spin' : ''}`} />
+                <span className="hidden sm:inline">{loading ? 'Syncing' : 'Refresh'}</span>
               </Button>
             )}
           </div>
@@ -287,7 +295,8 @@ export function AdminPortal() {
             desc={`${error} Signed in as ${authUser.email || 'unknown'} (role: ${profile?.role || 'not onboarded'}). Admin access requires arykothari@gmail.com or an assigned College Admin email.`}
             action={
               <div className="flex flex-wrap gap-2 justify-center">
-                <Button variant="secondary" onClick={() => openAuthModal('student')}>Switch Google Account</Button>
+                <Button variant="secondary" onClick={loadOverview}><RefreshCw className="h-3.5 w-3.5" /> Retry</Button>
+                <Button variant="outline" onClick={() => openAuthModal('student')}>Switch Account</Button>
                 <Button variant="outline" onClick={async () => { await signOutUser(); loadOverview(); }}>Sign Out</Button>
               </div>
             }

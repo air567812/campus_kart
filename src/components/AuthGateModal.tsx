@@ -53,12 +53,27 @@ export function AuthGateModal() {
   }, [authModalOpen, authModalRole, activeCollege?.id, colleges]);
 
   const targetCollege = colleges.find((c) => c.id === collegeId) || activeCollege;
+  const allowedDomains = (targetCollege?.emailDomains || []).map((d) => d.trim().toLowerCase().replace(/^@/, '')).filter(Boolean);
+  const isCustomerRole = role === 'student' || role === 'faculty';
+
+  const checkDomainMatch = (em: string) => {
+    const clean = em.trim().toLowerCase();
+    const dom = clean.split('@')[1] || '';
+    if (!dom || allowedDomains.length === 0) return true;
+    return allowedDomains.some((d) => dom === d || dom.endsWith(`.${d}`));
+  };
 
   const handleEmailAuthSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
     setError('');
     if (!emailInput.trim() || !passwordInput) {
       setError('Enter both email address and password.');
+      return;
+    }
+    if (isCustomerRole && allowedDomains.length > 0 && !checkDomainMatch(emailInput)) {
+      setError(
+        `Only ${targetCollege?.name || 'university'} email addresses (${allowedDomains.map((d) => '@' + d).join(', ')}) can sign in as a customer.`
+      );
       return;
     }
     setAuthSubmitting(true);
@@ -119,7 +134,7 @@ export function AuthGateModal() {
     { id: 'vendor' as UserRole, label: 'Shop Owner', icon: Store, desc: 'Own Email ID' },
   ];
   const isVendorMode = role === 'vendor';
-  const exampleDomain = targetCollege?.emailDomains?.[0] || 'college.ac.in';
+  const exampleDomain = allowedDomains[0] || 'paruluniversity.ac.in';
 
   return (
     <Modal
@@ -129,7 +144,9 @@ export function AuthGateModal() {
       subtitle={
         isVendorMode
           ? 'Sign in or create an account with ANY personal or business email — no College ID required'
-          : 'Works with ANY email ID (Email/Password works inside Android APKs & all browsers)'
+          : isCustomerRole
+          ? `Use your verified @${exampleDomain} email address for ${targetCollege?.name || 'your university'}`
+          : 'Works with Email/Password (APKs & browsers) or Google Sign-In'
       }
       maxWidth="max-w-xl"
     >
@@ -193,13 +210,32 @@ export function AuthGateModal() {
               />
             )}
 
+            {isCustomerRole && colleges.length > 0 && (
+              <div>
+                <label className="block text-[11px] font-semibold text-slate-600 dark:text-slate-300 mb-1">
+                  University (requires @{exampleDomain} email)
+                </label>
+                <select
+                  value={collegeId}
+                  onChange={(e) => { setCollegeId(e.target.value); setError(''); }}
+                  className="w-full rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 px-3 py-2 text-xs font-semibold outline-none focus:border-orange-500"
+                >
+                  {colleges.map((c) => (
+                    <option key={c.id} value={c.id}>
+                      {c.name} (@{(c.emailDomains || ['college.ac.in'])[0]})
+                    </option>
+                  ))}
+                </select>
+              </div>
+            )}
+
             <input
               type="email"
               required
               autoComplete="email"
               value={emailInput}
               onChange={(e) => setEmailInput(e.target.value)}
-              placeholder={isVendorMode ? 'shopowner@gmail.com' : `you@${exampleDomain} or any email`}
+              placeholder={isVendorMode ? 'shopowner@gmail.com' : `you@${exampleDomain}`}
               className="w-full rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 px-3 py-2.5 text-sm outline-none focus:border-orange-500"
             />
 
