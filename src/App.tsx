@@ -10,47 +10,15 @@ const AdminPortal = lazy(() => import('./apps/AdminPortal').then((m) => ({ defau
 const DownloadAppsPage = lazy(() => import('./apps/DownloadAppsPage').then((m) => ({ default: m.DownloadAppsPage })));
 
 function AppRouter() {
-  const { route, navigate, authUser, profile } = useCampusKart();
-
-  const lockedHome =
-    authUser && profile?.role === 'vendor'
-      ? '/vendor'
-      : authUser && profile?.role === 'delivery_partner'
-      ? '/rider'
-      : authUser && (profile?.role === 'super_admin' || profile?.role === 'college_admin')
-      ? '/admin'
-      : null;
-
-  const isHubOrDownloads = route === '/' || route === '' || route.startsWith('/downloads');
-  let allowHubViaLogo = false;
-  try {
-    allowHubViaLogo = sessionStorage.getItem('ck_hub_via_logo') === '1';
-  } catch {
-    allowHubViaLogo = false;
-  }
-
-  React.useEffect(() => {
-    if (route.startsWith('/vendor') || route.startsWith('/rider') || route.startsWith('/admin')) {
-      try {
-        sessionStorage.removeItem('ck_hub_via_logo');
-      } catch {
-        // ignore
-      }
-    }
-    if (lockedHome && isHubOrDownloads && !allowHubViaLogo) {
-      window.history.replaceState({}, '', lockedHome);
-      navigate(lockedHome);
-    }
-  }, [lockedHome, isHubOrDownloads, allowHubViaLogo, route, navigate]);
-
-  const effectiveRoute = lockedHome && isHubOrDownloads && !allowHubViaLogo ? lockedHome : route;
+  const { route } = useCampusKart();
 
   let page = <LandingHub />;
-  if (effectiveRoute.startsWith('/app')) page = <CustomerApp />;
-  else if (effectiveRoute.startsWith('/rider')) page = <RiderApp />;
-  else if (effectiveRoute.startsWith('/vendor')) page = <VendorApp />;
-  else if (effectiveRoute.startsWith('/admin')) page = <AdminPortal />;
-  else if (effectiveRoute.startsWith('/downloads')) page = <DownloadAppsPage />;
+  if (route.startsWith('/app')) page = <CustomerApp />;
+  else if (route.startsWith('/rider')) page = <RiderApp />;
+  else if (route.startsWith('/vendor')) page = <VendorApp />;
+  else if (route.startsWith('/super-admin')) page = <AdminPortal portalMode="super_admin" />;
+  else if (route.startsWith('/admin')) page = <AdminPortal portalMode="college_admin" />;
+  else if (route.startsWith('/downloads')) page = <DownloadAppsPage />;
 
   return (
     <>

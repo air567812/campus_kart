@@ -24,10 +24,12 @@ import { useCampusKart } from '../lib/store';
 import { BrandMark, Button, Card, EmptyState, Modal, StatTile, StatusBadge, ThemeToggle } from '../components/ui';
 import { ContactOtpGate } from '../components/ContactOtpGate';
 import { CampusGpsPinManager, MoneySplitConfigEditor } from '../components/CampusGpsAndSplitTools';
+import { PullToRefresh } from '../components/PullToRefresh';
 import type { AuditLog, CampusLocation, College, Coupon, MoneySplitConfig, Order, PayoutRecord, RiderProfile, SupportTicket, UserProfile, Vendor } from '../lib/types';
 
-export function AdminPortal() {
+export function AdminPortal({ portalMode = 'college_admin' }: { portalMode?: 'super_admin' | 'college_admin' }) {
   const { authUser, profile, openAuthModal, toast, refreshCatalog } = useCampusKart();
+  const isSuperPortal = portalMode === 'super_admin';
   const [tab, setTab] = useState<'overview' | 'colleges' | 'verifications' | 'campus' | 'finance' | 'audit'>('overview');
   const [filterCollegeId, setFilterCollegeId] = useState('');
   const [ticketRoleFilter, setTicketRoleFilter] = useState<'all' | 'customer' | 'delivery_partner' | 'vendor'>('all');
@@ -254,21 +256,12 @@ export function AdminPortal() {
     <div className="min-h-screen bg-slate-50 dark:bg-slate-950 pb-16 overflow-x-hidden">
       <header className="sticky top-0 z-40 border-b border-slate-200 dark:border-slate-800 bg-white/90 dark:bg-slate-950/90 backdrop-blur-md">
         <div className="max-w-7xl mx-auto px-3 sm:px-6 h-16 flex items-center justify-between gap-2">
-          <BrandMark size="sm" subtitle={data?.scope === 'super_admin' ? (filterCollegeId ? 'College Admin View' : 'Super & College Admin') : 'College Admin'} />
+          <BrandMark size="sm" subtitle={isSuperPortal ? 'Super Admin' : 'College Admin'} />
           <div className="flex items-center gap-1.5 sm:gap-2 shrink-0">
             <ThemeToggle />
             {authUser && (
-              <Button
-                size="sm"
-                variant="outline"
-                onClick={async () => {
-                  await Promise.all([loadOverview(), refreshCatalog(filterCollegeId || undefined)]);
-                }}
-                disabled={loading}
-                aria-label="Refresh"
-              >
+              <Button size="sm" variant="outline" onClick={loadOverview} disabled={loading} aria-label="Refresh">
                 <RefreshCw className={`h-3.5 w-3.5 ${loading ? 'animate-spin' : ''}`} />
-                <span className="hidden sm:inline">{loading ? 'Syncing' : 'Refresh'}</span>
               </Button>
             )}
           </div>
@@ -276,84 +269,27 @@ export function AdminPortal() {
       </header>
 
       <ContactOtpGate
-        appName="Admin Console"
-        role="student"
-        subtitle="Sign in and verify both your Email ID and Phone Number via OTP to access the CampusKart Admin Console."
-        signedOutFallback={
-          <main className="max-w-6xl mx-auto px-3 sm:px-6 py-8 sm:py-14">
-            <div className="grid lg:grid-cols-12 rounded-3xl overflow-hidden shadow-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900">
-              <div className="lg:col-span-7 bg-gradient-to-br from-slate-900 via-slate-900 to-indigo-950 p-7 sm:p-10 text-white flex flex-col justify-between gap-8">
-                <div className="space-y-4">
-                  <span className="inline-flex items-center gap-2 rounded-full bg-white/10 border border-white/15 px-3 py-1 text-xs font-bold text-slate-200">
-                    <ShieldCheck className="h-3.5 w-3.5 text-emerald-400" /> Enterprise Operations Console
-                  </span>
-                  <h1 className="text-3xl sm:text-4xl font-extrabold tracking-tight leading-tight">
-                    Manage campuses, vendors, riders &amp; payouts in one console.
-                  </h1>
-                  <p className="text-sm text-slate-300 leading-relaxed max-w-lg">
-                    Strict multi-tenant isolation keeps every university&apos;s students, shops, orders, locations, and revenue splits completely separated.
-                  </p>
-                </div>
-
-                <div className="grid sm:grid-cols-3 gap-3">
-                  <div className="rounded-2xl bg-white/10 border border-white/10 p-3.5">
-                    <Building2 className="h-4 w-4 text-sky-400 mb-1.5" />
-                    <div className="text-xs font-extrabold">Multi-Campus</div>
-                    <div className="text-[11px] text-slate-300 mt-0.5">Add universities &amp; email domains anytime</div>
-                  </div>
-                  <div className="rounded-2xl bg-white/10 border border-white/10 p-3.5">
-                    <IndianRupee className="h-4 w-4 text-emerald-400 mb-1.5" />
-                    <div className="text-xs font-extrabold">Live Split Rules</div>
-                    <div className="text-[11px] text-slate-300 mt-0.5">₹5 college cut · 5/8/10% slabs · +₹20 reward</div>
-                  </div>
-                  <div className="rounded-2xl bg-white/10 border border-white/10 p-3.5">
-                    <FileText className="h-4 w-4 text-amber-400 mb-1.5" />
-                    <div className="text-xs font-extrabold">Full Audit Logs</div>
-                    <div className="text-[11px] text-slate-300 mt-0.5">Approvals, refunds &amp; payout tracking</div>
-                  </div>
-                </div>
-              </div>
-
-              <div className="lg:col-span-5 p-7 sm:p-10 flex flex-col justify-center space-y-5">
-                <div>
-                  <div className="text-xs font-bold uppercase tracking-wider text-slate-400">Authorized Staff Only</div>
-                  <h2 className="text-2xl font-extrabold text-slate-900 dark:text-white mt-1">Admin Sign In</h2>
-                  <p className="text-xs sm:text-sm text-slate-500 dark:text-slate-400 mt-1.5">
-                    Sign in with your authorized Super Admin or College Admin account to continue.
-                  </p>
-                </div>
-
-                <div className="rounded-2xl bg-slate-50 dark:bg-slate-800/60 border border-slate-200/80 dark:border-slate-700/60 p-4 space-y-2 text-xs text-slate-600 dark:text-slate-300">
-                  <div className="flex items-center gap-2"><ShieldCheck className="h-4 w-4 text-emerald-500 shrink-0" /> Approve vendors, students, faculty &amp; riders</div>
-                  <div className="flex items-center gap-2"><MapPin className="h-4 w-4 text-orange-500 shrink-0" /> Manage campus GPS pins &amp; distance slabs</div>
-                  <div className="flex items-center gap-2"><IndianRupee className="h-4 w-4 text-indigo-500 shrink-0" /> Reconcile payouts &amp; handle complaints</div>
-                </div>
-
-                <Button size="lg" variant="secondary" className="w-full" onClick={() => openAuthModal('student')}>
-                  <ShieldCheck className="h-4 w-4" /> Sign In to Admin Console
-                </Button>
-              </div>
-            </div>
-          </main>
-        }
+        appName={isSuperPortal ? 'Super Admin Console' : 'College Admin Console'}
+        role={portalMode}
+        subtitle="Sign in with authorized administrator credentials to manage universities, campus maps, verifications, and orders."
       >
+      <PullToRefresh onRefresh={loadOverview} refreshing={loading}>
       <main className="max-w-7xl mx-auto px-3 sm:px-6 pt-5 space-y-5">
         {!authUser ? (
           <EmptyState
             icon={<ShieldCheck className="h-7 w-7 text-slate-700 dark:text-slate-200" />}
-            title="Administrator Sign-In Required"
-            desc="Sign in with your authorized Super Admin or College Admin Google account (arykothari@gmail.com is pre-authorized across all campuses) to manage verifications, vendors, coupons, orders & payouts."
-            action={<Button variant="secondary" onClick={() => openAuthModal('student')}>Sign in with Google</Button>}
+            title={isSuperPortal ? 'Super Admin Sign-In Required' : 'College Admin Sign-In Required'}
+            desc="Sign in with your authorized administrator account to manage universities, campus coordinates, shops, riders, and orders."
+            action={<Button variant="secondary" onClick={() => openAuthModal(portalMode)}>{isSuperPortal ? 'Super Admin Login' : 'College Admin Login'}</Button>}
           />
         ) : error ? (
           <EmptyState
             icon={<AlertTriangle className="h-7 w-7 text-amber-500" />}
             title="Administrator Access Restricted"
-            desc={`${error} Signed in as ${authUser.email || 'unknown'} (role: ${profile?.role || 'not onboarded'}). Admin access requires arykothari@gmail.com or an assigned College Admin email.`}
+            desc={`${error} Signed in as ${authUser.email || 'unknown'} (role: ${profile?.role || 'not onboarded'}).`}
             action={
               <div className="flex flex-wrap gap-2 justify-center">
-                <Button variant="secondary" onClick={loadOverview}><RefreshCw className="h-3.5 w-3.5" /> Retry</Button>
-                <Button variant="outline" onClick={() => openAuthModal('student')}>Switch Account</Button>
+                <Button variant="secondary" onClick={() => openAuthModal(portalMode)}>Switch Account</Button>
                 <Button variant="outline" onClick={async () => { await signOutUser(); loadOverview(); }}>Sign Out</Button>
               </div>
             }
@@ -877,6 +813,7 @@ export function AdminPortal() {
           </>
         )}
       </main>
+      </PullToRefresh>
       </ContactOtpGate>
 
       {/* Register College Modal */}

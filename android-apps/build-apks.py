@@ -67,6 +67,18 @@ APPS = [
         "bg": "#EEF2FF",
         "icon_type": "store",
     },
+    {
+        "slug": "superadmin",
+        "apk_name": "CampusKart-SuperAdmin.apk",
+        "package": "in.campuskart.admin",
+        "label": "CampusKart Admin",
+        "subtitle": "Super Admin Console",
+        "url": f"{BASE_URL}/super-admin",
+        "primary": "#0F172A",
+        "primary_dark": "#334155",
+        "bg": "#F1F5F9",
+        "icon_type": "shield",
+    },
 ]
 
 DENSITIES = {
@@ -112,19 +124,22 @@ def generate_icon(size: int, c1_hex: str, c2_hex: str, icon_type: str) -> Image.
         # Shopping bag outline + handle
         d.arc((186, 118, 326, 258), start=180, end=360, fill=white, width=28)
         d.polygon([(136, 198), (376, 198), (350, 392), (162, 392)], fill=white)
-        # Smile eyes accent
         d.ellipse((202, 266, 232, 296), fill=c1)
         d.ellipse((280, 266, 310, 296), fill=c1)
         d.arc((210, 296, 302, 356), start=15, end=165, fill=c2, width=18)
     elif icon_type == "bolt":
-        # Express delivery badge + lightning bolt
         d.ellipse((116, 116, 396, 396), outline=soft, width=18)
         d.polygon(
             [(276, 134), (178, 274), (252, 274), (232, 382), (336, 234), (262, 234)],
             fill=white,
         )
+    elif icon_type == "shield":
+        d.polygon(
+            [(256, 112), (384, 162), (366, 300), (256, 404), (146, 300), (128, 162)],
+            fill=white,
+        )
+        d.line([(208, 258), (242, 294), (312, 216)], fill=c1, width=26)
     else:
-        # Storefront awning + building
         d.rounded_rectangle((136, 232, 376, 388), radius=22, fill=white)
         d.polygon([(118, 236), (146, 152), (366, 152), (394, 236)], fill=white)
         d.rounded_rectangle((222, 294, 290, 388), radius=12, fill=c1)
@@ -146,9 +161,10 @@ def write_manifest(app_dir: Path, app: dict):
     <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE" />
     <uses-permission android:name="android.permission.ACCESS_FINE_LOCATION" />
     <uses-permission android:name="android.permission.ACCESS_COARSE_LOCATION" />
-    <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
     <uses-permission android:name="android.permission.CAMERA" />
+    <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
     <uses-feature android:name="android.hardware.camera" android:required="false" />
+    <uses-feature android:name="android.hardware.location.gps" android:required="false" />
 
     <application
         android:allowBackup="true"
@@ -300,63 +316,6 @@ public class MainActivity extends Activity {{
         root.addView(webView, new FrameLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT,
                 ViewGroup.LayoutParams.MATCH_PARENT));
-
-        // Lightweight native pull-to-refresh banner (zero extra AndroidX dependency)
-        final TextView pullBadge = new TextView(this);
-        pullBadge.setText("↓ Release to refresh");
-        pullBadge.setTextSize(12);
-        pullBadge.setTypeface(null, Typeface.BOLD);
-        pullBadge.setTextColor(Color.WHITE);
-        pullBadge.setBackgroundColor(Color.parseColor("{app["primary"]}"));
-        pullBadge.setPadding(36, 14, 36, 14);
-        pullBadge.setVisibility(View.GONE);
-        FrameLayout.LayoutParams pullParams = new FrameLayout.LayoutParams(
-                ViewGroup.LayoutParams.WRAP_CONTENT,
-                ViewGroup.LayoutParams.WRAP_CONTENT);
-        pullParams.gravity = Gravity.TOP | Gravity.CENTER_HORIZONTAL;
-        pullParams.topMargin = 20;
-        root.addView(pullBadge, pullParams);
-
-        final float[] touchStartY = new float[]{{ -1f }};
-        final boolean[] readyToRefresh = new boolean[]{{ false }};
-        webView.setOnTouchListener((v, event) -> {{
-            if (event.getAction() == android.view.MotionEvent.ACTION_DOWN) {{
-                if (webView.getScrollY() <= 2) {{
-                    touchStartY[0] = event.getRawY();
-                }} else {{
-                    touchStartY[0] = -1f;
-                }}
-                readyToRefresh[0] = false;
-            }} else if (event.getAction() == android.view.MotionEvent.ACTION_MOVE && touchStartY[0] >= 0f) {{
-                float delta = event.getRawY() - touchStartY[0];
-                if (delta > 110f && webView.getScrollY() <= 2) {{
-                    pullBadge.setVisibility(View.VISIBLE);
-                    if (delta > 210f) {{
-                        pullBadge.setText("↻ Release to refresh data");
-                        readyToRefresh[0] = true;
-                    }} else {{
-                        pullBadge.setText("↓ Pull down to refresh");
-                        readyToRefresh[0] = false;
-                    }}
-                }}
-            }} else if (event.getAction() == android.view.MotionEvent.ACTION_UP || event.getAction() == android.view.MotionEvent.ACTION_CANCEL) {{
-                if (readyToRefresh[0]) {{
-                    pullBadge.setText("Refreshing...");
-                    webView.evaluateJavascript(
-                        "(function(){{ if (window.__ckAppReady !== false) {{ window.dispatchEvent(new Event('ck:refresh')); return 'ok'; }} return 'reload'; }})()",
-                        result -> {{
-                            if (result != null && result.contains("reload")) webView.reload();
-                        }}
-                    );
-                    pullBadge.postDelayed(() -> pullBadge.setVisibility(View.GONE), 900);
-                }} else {{
-                    pullBadge.setVisibility(View.GONE);
-                }}
-                touchStartY[0] = -1f;
-                readyToRefresh[0] = false;
-            }}
-            return false;
-        }});
 
         progressBar = new ProgressBar(this, null, android.R.attr.progressBarStyleHorizontal);
         progressBar.setMax(100);
@@ -512,12 +471,6 @@ public class MainActivity extends Activity {{
                 }}
 
                 if (host.equals(APP_HOST) || host.endsWith(".run.app") || host.endsWith(".cloud.run")) {{
-                    String path = uri.getPath() != null ? uri.getPath() : "/";
-                    boolean isLockedApp = START_URL.endsWith("/vendor") || START_URL.endsWith("/rider");
-                    if (isLockedApp && (path.equals("/") || path.isEmpty() || path.startsWith("/downloads"))) {{
-                        view.loadUrl(START_URL);
-                        return true;
-                    }}
                     return false;
                 }}
 
@@ -547,6 +500,13 @@ public class MainActivity extends Activity {{
 
             @Override
             public void onGeolocationPermissionsShowPrompt(String origin, android.webkit.GeolocationPermissions.Callback callback) {{
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M
+                        && checkSelfPermission(android.Manifest.permission.ACCESS_FINE_LOCATION) != android.content.pm.PackageManager.PERMISSION_GRANTED) {{
+                    requestPermissions(new String[]{{
+                            android.Manifest.permission.ACCESS_FINE_LOCATION,
+                            android.Manifest.permission.ACCESS_COARSE_LOCATION
+                    }}, 2001);
+                }}
                 callback.invoke(origin, true, false);
             }}
 
@@ -554,9 +514,14 @@ public class MainActivity extends Activity {{
             public boolean onShowFileChooser(WebView view, ValueCallback<Uri[]> callback, FileChooserParams params) {{
                 if (filePathCallback != null) filePathCallback.onReceiveValue(null);
                 filePathCallback = callback;
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M
+                        && checkSelfPermission(android.Manifest.permission.CAMERA) != android.content.pm.PackageManager.PERMISSION_GRANTED) {{
+                    requestPermissions(new String[]{{ android.Manifest.permission.CAMERA }}, 2002);
+                }}
                 try {{
-                    Intent intent = params.createIntent();
-                    startActivityForResult(intent, FILE_CHOOSER_REQUEST);
+                    Intent baseIntent = params.createIntent();
+                    Intent chooser = Intent.createChooser(baseIntent, "Select Image or Camera");
+                    startActivityForResult(chooser, FILE_CHOOSER_REQUEST);
                     return true;
                 }} catch (Exception e) {{
                     filePathCallback = null;
@@ -578,13 +543,6 @@ public class MainActivity extends Activity {{
 
     @Override
     public void onBackPressed() {{
-        boolean isLockedApp = START_URL.endsWith("/vendor") || START_URL.endsWith("/rider");
-        String current = webView != null && webView.getUrl() != null ? webView.getUrl() : START_URL;
-        String currentPath = Uri.parse(current).getPath() != null ? Uri.parse(current).getPath() : "/";
-        if (isLockedApp && (currentPath.equals("/vendor") || currentPath.equals("/rider") || currentPath.equals("/"))) {{
-            moveTaskToBack(true);
-            return;
-        }}
         if (webView != null && webView.canGoBack()) {{
             webView.goBack();
         }} else {{

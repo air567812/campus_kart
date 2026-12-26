@@ -200,3 +200,121 @@ export function walkingMeters(p1, p2, factor = 1.25) {
   const straight = haversineMeters(p1.lat, p1.lng, p2.lat, p2.lng);
   return Math.max(10, Math.round(straight * factor));
 }
+
+/**
+ * Computes straight-line (Haversine) distance and practical walking route distance.
+ * Uses Dijkstra shortest path over verified campusRoads edges when available;
+ * otherwise reports routeSource explicitly as 'haversine_estimate' rather than
+ * pretending straight-line distance is an exact pedestrian route.
+ */
+export function computeWalkingRoute({ pickup, drop, roads = [], factor = 1.25 }) {
+  const hasCoords =
+    pickup && drop &&
+    Number.isFinite(Number(pickup.lat)) && Number.isFinite(Number(pickup.lng)) &&
+    Number.isFinite(Number(drop.lat)) && Number.isFinite(Number(drop.lng));
+
+  if (!hasCoords) {
+    return {
+      straightLineMeters: null,
+      walkingMeters: null,
+      routeSource: 'unverified_coordinates',
+      pathCoords: [],
+      isEstimated: true,
+    };
+  }
+
+  const p1 = { lat: Number(pickup.lat), lng: Number(pickup.lng) };
+  const p2 = { lat: Number(drop.lat), lng: Number(drop.lng) };
+  const straightLineMeters = Math.max(1, Math.round(haversineMeters(p1.lat, p1.lng, p2.lat, p2.lng)));
+
+  // Try shortest path over accessible campusRoads graph if roads exist
+  const accessible = (roads || []).filter((r) => r && r.accessStatus !== 'closed' && Array.isArray(r.coordinates) && r.coordinates.length >= 2);
+  if (accessible.length > 0) {
+    const nodeKey = (pt) => `${Number(pt.lat).toFixed(5)},${Number(pt.lng).toFixed(5)}`;
+    const nodes = new Map();
+    const adj = new Map();
+    const addEdge = (a, b, w) => {
+      const ka = nodeKey(a);
+      const kb = nodeKey(b);
+      if (!nodes.has(ka)) nodes.set(ka, { lat: Number(a.lat), lng: Number(a.lng) });
+      if (!nodes.has(kb)) nodes.set(kb, { lat: Number(b.lat), lng: Number(b.lng) });
+      if (!adj.has(ka)) adj.set(ka, []);
+      if (!adj.has(kb)) adj.set(kb, []);
+      adj.get(ka).push({ to: kb, w });
+      adj.get(kb).push({ to: ka, w });
+    };
+    for (const r of accessible) {
+      for (let i = 0; i < r.coordinates.length - 1; i++) {
+        const c1 = r.coordinates[i];
+        const c2 = r.coordinates[i + 1];
+        const w = haversineMeters(c1.lat, c1.lng, c2.lat, c2.lng);
+        addEdge(c1, c2, w);
+      }
+    }
+    const nearestNode = (target) => {
+      let bestK = null;
+      let bestD = Infinity;
+      for (const [k, pt] of nodes.entries()) {
+        const d = haversineMeters(target.lat, target.lng, pt.lat, pt.lng);
+        if (d < bestD) {
+          bestD = d;
+          bestK = k;
+        }
+      }
+      return bestK && bestD <= 400 ? { key: bestK, dist: bestD } : null;
+    };
+    const start = nearestNode(p1);
+    const end = nearestNode(p2);
+    if (start && end) {
+      const distMap = new Map([[start.key, 0]]);
+      const prev = new Map();
+      const unvisited = new Set(nodes.keys());
+      while (unvisited.size > 0) {
+        let cur = null;
+        let curD = Infinity;
+        for (const k of unvisited) {
+          const d = distMap.has(k) ? distMap.get(k) : Infinity;
+          if (d < curD) {
+            cur = k;
+            curD = d;
+          }
+        }
+        if (!cur || cur === end.key || curD === Infinity) break;
+        unvisited.delete(cur);
+        for (const edge of adj.get(cur) || []) {
+          const nd = curD + edge.w;
+          if (nd < (distMap.get(edge.to) ?? Infinity)) {
+            distMap.set(edge.to, nd);
+            prev.set(edge.to, cur);
+          }
+        }
+      }
+      if (distMap.has(end.key)) {
+        const pathCoords = [p2];
+        let step = end.key;
+        while (step) {
+          pathCoords.push(nodes.get(step));
+          step = prev.get(step);
+        }
+        pathCoords.push(p1);
+        pathCoords.reverse();
+        const total = Math.max(straightLineMeters, Math.round(start.dist + distMap.get(end.key) + end.dist));
+        return {
+          straightLineMeters,
+          walkingMeters: total,
+          routeSource: 'campus_road_graph',
+          pathCoords,
+          isEstimated: false,
+        };
+      }
+    }
+  }
+
+  return {
+    straightLineMeters,
+    walkingMeters: Math.max(10, Math.round(straightLineMeters * factor)),
+    routeSource: 'haversine_estimate',
+    pathCoords: [p1, p2],
+    isEstimated: true,
+  };
+}

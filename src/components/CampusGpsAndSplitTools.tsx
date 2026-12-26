@@ -1,6 +1,7 @@
 import React, { useEffect, useState } from 'react';
 import {
   Crosshair,
+  ExternalLink,
   IndianRupee,
   MapPin,
   RefreshCw,
@@ -11,6 +12,7 @@ import { apiRequest } from '../lib/api';
 import { useCampusKart } from '../lib/store';
 import type { CampusLocation, MoneySplitConfig } from '../lib/types';
 import { Button, Card } from './ui';
+import { CampusMap } from './CampusMap';
 
 interface GpsPinManagerProps {
   collegeId: string;
@@ -21,9 +23,10 @@ interface GpsPinManagerProps {
 
 export function CampusGpsPinManager({ collegeId, locations, onChanged, onDelete }: GpsPinManagerProps) {
   const { toast } = useCampusKart();
-  const [filter, setFilter] = useState<'all' | 'food_court' | 'academic' | 'hostel' | 'gate_c2' | 'mess'>('all');
+  const [filter, setFilter] = useState<'all' | 'food_court' | 'academic' | 'hostel' | 'admin_hospital' | 'gate_c2' | 'mess'>('all');
   const [search, setSearch] = useState('');
   const [pinDrafts, setPinDrafts] = useState<Record<string, { lat: string; lng: string }>>({});
+  const [activeMapTargetId, setActiveMapTargetId] = useState<string>('');
   const [savingId, setSavingId] = useState('');
   const [recalculating, setRecalculating] = useState(false);
 
@@ -31,7 +34,8 @@ export function CampusGpsPinManager({ collegeId, locations, onChanged, onDelete 
     if (filter === 'food_court' && !l.isFoodCourt && !/^F[1-8]$/i.test(l.code || '')) return false;
     if (filter === 'academic' && l.type !== 'academic_building') return false;
     if (filter === 'hostel' && l.type !== 'hostel') return false;
-    if (filter === 'gate_c2' && !l.isGate && l.type !== 'admission_cell' && l.code !== 'C2') return false;
+    if (filter === 'admin_hospital' && !['admin_block', 'admission_cell', 'hospital'].includes(l.type)) return false;
+    if (filter === 'gate_c2' && !l.isGate && l.type !== 'admission_cell' && l.code !== 'C2' && l.type !== 'transport') return false;
     if (filter === 'mess' && !l.isMess && l.type !== 'mess') return false;
     if (search.trim()) {
       const q = search.trim().toLowerCase();
@@ -71,7 +75,7 @@ export function CampusGpsPinManager({ collegeId, locations, onChanged, onDelete 
     );
   };
 
-  const savePin = async (l: CampusLocation) => {
+  const savePin = async (l: CampusLocation, source = 'google_earth_verified') => {
     const d = getDraft(l);
     const lat = Number(d.lat);
     const lng = Number(d.lng);
@@ -83,9 +87,9 @@ export function CampusGpsPinManager({ collegeId, locations, onChanged, onDelete 
     try {
       await apiRequest(`/api/admin/locations/${encodeURIComponent(l.id)}/pin`, {
         method: 'PUT',
-        body: JSON.stringify({ lat, lng }),
+        body: JSON.stringify({ lat, lng, coordinateSource: source, verificationStatus: 'verified' }),
       });
-      toast(`GPS pin saved for ${l.code || l.name}`, 'success');
+      toast(`Verified pin saved for ${l.code || l.name}`, 'success');
       await onChanged();
     } catch (err: any) {
       toast('Could not save GPS pin', 'error', err?.message);
@@ -104,7 +108,7 @@ export function CampusGpsPinManager({ collegeId, locations, onChanged, onDelete 
       toast(
         `Distances recalculated (${res.updatedCount} points)`,
         'success',
-        `Computed real walking metres from ${res.pinnedFoodCourts} pinned food court(s).`
+        `Computed walking metres from ${res.pinnedFoodCourts} pinned food court(s).`
       );
       await onChanged();
     } catch (err: any) {
@@ -115,6 +119,7 @@ export function CampusGpsPinManager({ collegeId, locations, onChanged, onDelete 
   };
 
   const pinnedCount = locations.filter((l) => Number.isFinite(Number(l.lat)) && Number.isFinite(Number(l.lng)) && l.lat !== null && l.lng !== null).length;
+  const activeTarget = locations.find((l) => l.id === activeMapTargetId);
 
   return (
     <Card className="p-5 space-y-4">
@@ -122,10 +127,10 @@ export function CampusGpsPinManager({ collegeId, locations, onChanged, onDelete 
         <div>
           <h3 className="font-extrabold flex items-center gap-2 text-sm sm:text-base">
             <MapPin className="h-4 w-4 text-orange-500" />
-            Campus GPS Pin &amp; Distance Tool ({pinnedCount}/{locations.length} pinned)
+            Campus Map &amp; Coordinate Verification ({pinnedCount}/{locations.length} verified)
           </h3>
           <p className="text-xs text-slate-500">
-            Drop real GPS pins on food courts (F1–F8), gates, academic buildings (A1–A26), hostels (H1–H34), and C2. M1 &amp; M2 are messes only.
+            Verify coordinates from Google Earth / Satellite imagery. Unverified buildings stay clearly marked until pinned.
           </p>
         </div>
         <Button size="sm" variant="emerald" onClick={recalculate} disabled={recalculating}>
@@ -133,6 +138,31 @@ export function CampusGpsPinManager({ collegeId, locations, onChanged, onDelete 
           {recalculating ? 'Calculating...' : 'Recalculate Walking Distances'}
         </Button>
       </div>
+
+      {/* Interactive Satellite Map for Click-to-Pin Verification */}
+      <CampusMap
+        locations={locations}
+        mode="admin"
+        height={320}
+        onPickCoords={
+          activeTarget
+            ? ({ lat, lng }) => {
+                setDraft(activeTarget.id, { lat: String(lat), lng: String(lng) }, activeTarget);
+                toast(`Picked (${lat}, ${lng}) for ${activeTarget.code || activeTarget.name}`, 'info', 'Click Save Pin to verify.');
+              }
+            : undefined
+        }
+      />
+      {activeTarget && (
+        <div className="text-xs rounded-xl bg-orange-50 dark:bg-orange-500/10 border border-orange-200 dark:border-orange-500/30 px-3 py-2 flex items-center justify-between">
+          <span>
+            Map pin target active: <strong>{activeTarget.name}</strong> — click its building roof on the Satellite map above.
+          </span>
+          <button type="button" onClick={() => setActiveMapTargetId('')} className="text-orange-600 font-bold cursor-pointer">
+            Done
+          </button>
+        </div>
+      )}
 
       <div className="flex flex-wrap items-center gap-2">
         <input
@@ -147,6 +177,7 @@ export function CampusGpsPinManager({ collegeId, locations, onChanged, onDelete 
             { id: 'food_court' as const, label: 'Food Courts (F1–F8)' },
             { id: 'academic' as const, label: 'Academic (A1–A26)' },
             { id: 'hostel' as const, label: 'Hostels (H1–H34)' },
+            { id: 'admin_hospital' as const, label: 'Admin & Hospital' },
             { id: 'gate_c2' as const, label: 'Gates & C2' },
             { id: 'mess' as const, label: 'Messes (M1–M2)' },
           ].map((f) => (
@@ -172,6 +203,7 @@ export function CampusGpsPinManager({ collegeId, locations, onChanged, onDelete 
         ) : (
           visible.map((l) => {
             const d = getDraft(l);
+            const hasPin = l.lat !== null && l.lat !== undefined && l.lng !== null && l.lng !== undefined;
             return (
               <div key={l.id} className="rounded-xl border border-slate-200 dark:border-slate-800 bg-slate-50/60 dark:bg-slate-800/35 p-3 text-xs space-y-2">
                 <div className="flex flex-wrap items-start justify-between gap-2">
@@ -188,9 +220,13 @@ export function CampusGpsPinManager({ collegeId, locations, onChanged, onDelete 
                           Mess (Not Pickup)
                         </span>
                       )}
-                      {l.isEstimated === false && (
+                      {hasPin ? (
                         <span className="rounded-full bg-emerald-100 dark:bg-emerald-950/50 text-emerald-700 dark:text-emerald-300 px-2 py-0.5 text-[10px] font-bold">
-                          GPS Exact
+                          Verified Pin
+                        </span>
+                      ) : (
+                        <span className="rounded-full bg-amber-50 dark:bg-amber-950/40 text-amber-700 dark:text-amber-300 px-2 py-0.5 text-[10px] font-bold">
+                          Awaiting Google Earth
                         </span>
                       )}
                     </div>
@@ -200,14 +236,26 @@ export function CampusGpsPinManager({ collegeId, locations, onChanged, onDelete 
                       {l.secondFoodCourt ? ` · 2nd: ${l.secondFoodCourt} ${l.secondDistanceM}m${l.secondCrossesRoad ? ' (crossing)' : ''}` : ''}
                     </div>
                   </div>
-                  <button
-                    type="button"
-                    onClick={() => onDelete(`/api/admin/locations/${encodeURIComponent(l.id)}`, `location "${l.name}"`)}
-                    className="p-1 text-slate-400 hover:text-rose-500 cursor-pointer"
-                    aria-label={`Delete ${l.name}`}
-                  >
-                    <Trash2 className="h-3.5 w-3.5" />
-                  </button>
+                  <div className="flex items-center gap-1.5">
+                    {hasPin && (
+                      <a
+                        href={`https://earth.google.com/web/@${l.lat},${l.lng},85a,350d,35y,0h,0t,0r`}
+                        target="_blank"
+                        rel="noreferrer"
+                        className="text-[10px] font-bold text-orange-600 inline-flex items-center gap-0.5 hover:underline"
+                      >
+                        Earth <ExternalLink className="h-3 w-3" />
+                      </a>
+                    )}
+                    <button
+                      type="button"
+                      onClick={() => onDelete(`/api/admin/locations/${encodeURIComponent(l.id)}`, `location "${l.name}"`)}
+                      className="p-1 text-slate-400 hover:text-rose-500 cursor-pointer"
+                      aria-label={`Delete ${l.name}`}
+                    >
+                      <Trash2 className="h-3.5 w-3.5" />
+                    </button>
+                  </div>
                 </div>
 
                 <div className="flex flex-wrap items-center gap-1.5">
@@ -225,6 +273,9 @@ export function CampusGpsPinManager({ collegeId, locations, onChanged, onDelete 
                     onChange={(e) => setDraft(l.id, { lng: e.target.value }, l)}
                     className="w-32 rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 px-2 py-1 text-[11px] font-mono"
                   />
+                  <Button size="sm" variant={activeMapTargetId === l.id ? 'primary' : 'outline'} onClick={() => setActiveMapTargetId(activeMapTargetId === l.id ? '' : l.id)}>
+                    <MapPin className="h-3 w-3" /> {activeMapTargetId === l.id ? 'Picking...' : 'Map Pick'}
+                  </Button>
                   <Button size="sm" variant="outline" onClick={() => useMyGps(l)}>
                     <Crosshair className="h-3 w-3" /> Use GPS
                   </Button>

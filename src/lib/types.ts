@@ -57,7 +57,23 @@ export interface CampusLocation {
   id: string;
   collegeId: string;
   code?: string;
-  type: 'hostel' | 'academic_building' | 'department' | 'pickup_point' | 'admission_cell' | 'gate' | 'mess';
+  type:
+    | 'hostel'
+    | 'academic_building'
+    | 'admin_block'
+    | 'department'
+    | 'pickup_point'
+    | 'admission_cell'
+    | 'hospital'
+    | 'parking'
+    | 'sports_ground'
+    | 'bank'
+    | 'transport'
+    | 'temple'
+    | 'utility'
+    | 'security'
+    | 'gate'
+    | 'mess';
   name: string;
   shortLabel?: string;
   blocks: string[];
@@ -77,6 +93,11 @@ export interface CampusLocation {
   isEstimated?: boolean;
   lat?: number | null;
   lng?: number | null;
+  entranceLat?: number | null;
+  entranceLng?: number | null;
+  deliveryPoint?: string;
+  verificationStatus?: 'verified' | 'pending_verification' | 'needs_review';
+  coordinateSource?: string;
   notes?: string;
 }
 
@@ -110,7 +131,7 @@ export interface OrderMoneySplit {
 export interface DeliveryAddress {
   id: string;
   label: string;
-  locationType: 'hostel' | 'academic_building' | 'pickup_point' | 'admission_cell';
+  locationType: 'hostel' | 'academic_building' | 'pickup_point' | 'admission_cell' | 'hospital' | 'admin_block';
   buildingName: string;
   block?: string;
   roomOrDept?: string;
@@ -175,24 +196,23 @@ export interface Vendor {
   description: string;
   imageUrl: string;
   zone: string;
+  foodCourt?: string;
   shopAddress: string;
   operatingHours: string;
   isOpen: boolean;
   isFeatured: boolean;
+  isPureVeg?: boolean;
+  upiHandlePresent?: boolean;
+  fssaiValid?: boolean;
+  profileComplete?: boolean;
+  lat?: number | null;
+  lng?: number | null;
   rating: number;
   reviewCount: number;
   avgPrepTimeMins: number;
   minOrderAmount: number;
   commissionRatePct: number;
   verificationStatus: 'pending' | 'approved' | 'rejected' | 'suspended';
-  isPureVeg?: boolean;
-  compliance?: {
-    hasUpi: boolean;
-    hasFssai: boolean;
-    ready: boolean;
-    upiHandleMasked: string;
-    fssaiMasked: string;
-  };
   createdAt?: string;
   updatedAt?: string;
 }

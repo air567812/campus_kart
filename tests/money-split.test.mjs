@@ -160,4 +160,46 @@ test('walkingMeters produces realistic campus walking distances from GPS pins', 
   assert.ok(d > 250 && d < 310, `Unexpected walking distance: ${d}m`);
 });
 
+test('All C1-C5, E1-E5, P1-P8, G1-G10, B1, TS, T, STP, V1, PU-EQUESTRIAN digitized without duplicates or invented coords', () => {
+  const seen = new Set();
+  for (const l of PARUL_LOCATIONS) {
+    assert.ok(!seen.has(l.code), `Duplicate code found: ${l.code}`);
+    seen.add(l.code);
+    assert.equal(l.verificationStatus, 'pending_verification');
+    assert.equal(l.lat, null);
+    assert.equal(l.lng, null);
+  }
+  for (let i = 1; i <= 5; i++) assert.ok(seen.has(`C${i}`), `Missing C${i}`);
+  for (let i = 1; i <= 5; i++) assert.ok(seen.has(`E${i}`), `Missing E${i}`);
+  for (let i = 1; i <= 8; i++) assert.ok(seen.has(`P${i}`), `Missing P${i}`);
+  for (let i = 1; i <= 10; i++) assert.ok(seen.has(`G${i}`), `Missing G${i}`);
+  for (const extra of ['B1', 'TS', 'T', 'STP', 'V1', 'PU-EQUESTRIAN']) {
+    assert.ok(seen.has(extra), `Missing ${extra}`);
+  }
+});
+
+test('computeWalkingRoute uses Dijkstra road graph when roads exist and reports routeSource honestly', async () => {
+  const { computeWalkingRoute } = await import('../money-split.js');
+  const pickup = { lat: 22.2876, lng: 73.3647 };
+  const drop = { lat: 22.2886, lng: 73.3662 };
+  const estRoute = computeWalkingRoute({ pickup, drop, roads: [], factor: 1.25 });
+  assert.equal(estRoute.routeSource, 'haversine_estimate');
+  assert.ok(estRoute.walkingMeters >= estRoute.straightLineMeters);
+
+  const roads = [
+    {
+      accessStatus: 'open',
+      coordinates: [
+        { lat: 22.2876, lng: 73.3647 },
+        { lat: 22.2876, lng: 73.3662 },
+        { lat: 22.2886, lng: 73.3662 },
+      ],
+    },
+  ];
+  const graphRoute = computeWalkingRoute({ pickup, drop, roads, factor: 1.25 });
+  assert.equal(graphRoute.routeSource, 'campus_road_graph');
+  assert.equal(graphRoute.isEstimated, false);
+  assert.ok(graphRoute.walkingMeters > graphRoute.straightLineMeters);
+});
+
 console.log(`\nPassed ${passed} CampusKart Parul University & Money Split tests!`);

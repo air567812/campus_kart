@@ -31,7 +31,12 @@ import {
   calculateMoneySplit,
   getIstDateKey,
   walkingMeters,
+  haversineMeters,
+  computeWalkingRoute,
 } from './money-split.js';
+
+const UPI_REGEX = /^[a-zA-Z0-9.\-_]{2,256}@[a-zA-Z]{2,64}$/;
+const FSSAI_REGEX = /^\d{14}$/;
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -134,7 +139,7 @@ app.use(
     credentials: true,
   })
 );
-app.use(express.json({ limit: '12mb' }));
+app.use(express.json({ limit: '10mb' }));
 
 // Simple sliding-window rate limiter
 const rateBuckets = new Map();
@@ -351,27 +356,6 @@ async function ensureSeeded() {
     }
     if (vUpdates > 0) await vBatch.commit();
 
-    // Ensure Parul stationery vendor name has no "Print" label and seed 2 non-veg demo items for veg/non-veg filtering
-    const statRef = db.collection('vendors').doc('v-pu-stat');
-    const statSnap = await statRef.get();
-    if (statSnap.exists && /print/i.test(statSnap.data().name || '')) {
-      await statRef.update({ name: 'Campus Stationery Hub', updatedAt: nowIso() });
-    }
-    const nvIds = ['p-pu-nv-1', 'p-pu-nv-2'];
-    const nvSnaps = await db.getAll(...nvIds.map((nid) => db.collection('products').doc(nid)));
-    const nvBatch = db.batch();
-    let nvAdds = 0;
-    for (const s of nvSnaps) {
-      if (!s.exists) {
-        const seedItem = SEED_PRODUCTS.find((p) => p.id === s.id);
-        if (seedItem) {
-          nvBatch.set(s.ref, { ...seedItem, createdAt: nowIso(), updatedAt: nowIso() });
-          nvAdds += 1;
-        }
-      }
-    }
-    if (nvAdds > 0) await nvBatch.commit();
-
     // Ensure global moneySplitConfig exists
     const cfgRef = db.collection('platformConfig').doc('global');
     const cfgSnap = await cfgRef.get();
@@ -500,86 +484,6 @@ function assertTenant(profile, collegeId) {
   return Boolean(collegeId && profile.collegeId === collegeId);
 }
 
-const UPI_REGEX = /^[a-zA-Z0-9._-]{2,256}@[a-zA-Z]{2,64}$/;
-const FSSAI_REGEX = /^\d{14}$/;
-
-function isValidUpiHandle(upi = '') {
-  return UPI_REGEX.test(String(upi || '').trim());
-}
-
-function isValidFssaiNumber(fssai = '') {
-  return FSSAI_REGEX.test(String(fssai || '').trim().replace(/\s+/g, ''));
-}
-
-function maskUpi(upi = '') {
-  const s = String(upi || '').trim();
-  const [name, bank] = s.split('@');
-  if (!name || !bank) return '';
-  if (name.length <= 3) return `${name[0] || '*'}**@${bank}`;
-  return `${name.slice(0, 2)}${'*'.repeat(Math.min(5, name.length - 3))}${name.slice(-1)}@${bank}`;
-}
-
-function maskFssai(fssai = '') {
-  const clean = String(fssai || '').replace(/\D/g, '');
-  if (clean.length < 6) return '';
-  return `${clean.slice(0, 2)}********${clean.slice(-4)}`;
-}
-
-function buildVendorCompliance(secretData) {
-  const upi = String(secretData?.upiHandle || '').trim();
-  const fssai = String(secretData?.fssaiOrLicenseRef || '').trim().replace(/\s+/g, '');
-  const hasUpi = isValidUpiHandle(upi);
-  const hasFssai = isValidFssaiNumber(fssai);
-  return {
-    hasUpi,
-    hasFssai,
-    ready: hasUpi && hasFssai,
-    upiHandleMasked: hasUpi ? maskUpi(upi) : '',
-    fssaiMasked: hasFssai ? maskFssai(fssai) : '',
-  };
-}
-
-function isUniversityEmailAllowed(email = '', college = null) {
-  const cleanEmail = String(email || '').trim().toLowerCase();
-  const emailDomain = cleanEmail.split('@')[1] || '';
-  if (!emailDomain) return false;
-  const domains = Array.isArray(college?.emailDomains)
-    ? college.emailDomains.map((d) => String(d || '').trim().toLowerCase().replace(/^@/, '')).filter(Boolean)
-    : [];
-  if (domains.length === 0) return false;
-  return domains.some((d) => emailDomain === d || emailDomain.endsWith(`.${d}`));
-}
-
-function checkCustomerUniversityEmail(authUser, profile, college) {
-  if (isSuperAdmin(profile) || isCollegeAdminOf(profile, college?.id)) {
-    return { allowed: true };
-  }
-  const email = String(authUser?.email || '').trim().toLowerCase();
-  const domains = (college?.emailDomains || []).map((d) => `@${String(d || '').replace(/^@/, '')}`).join(', ') || '@college.ac.in';
-  if (!email) {
-    return {
-      allowed: false,
-      code: 'EMAIL_REQUIRED',
-      error: `Sign in with a verified ${college?.name || 'university'} email (${domains}) to continue.`,
-    };
-  }
-  if (!isUniversityEmailAllowed(email, college)) {
-    return {
-      allowed: false,
-      code: 'DOMAIN_NOT_ALLOWED',
-      error: `Only ${college?.name || 'university'} email addresses (${domains}) can sign in as a customer. You signed in with ${email}.`,
-    };
-  }
-  if (authUser?.email_verified !== true) {
-    return {
-      allowed: false,
-      code: 'EMAIL_NOT_VERIFIED',
-      error: `Please verify your ${college?.name || 'university'} email address (${email}) via the verification link in your inbox or Google Sign-In before continuing.`,
-    };
-  }
-  return { allowed: true };
-}
-
 // Compute unit price respecting faculty/student role and product discount
 function computeUnitPrice(product, role) {
   const base =
@@ -590,7 +494,7 @@ function computeUnitPrice(product, role) {
   return Math.max(1, Math.round(base * (1 - disc / 100)));
 }
 
-// Resolve delivery distance (metres) and road-crossing flag between pickup food court & drop point
+// Resolve delivery distance (metres), routeSource, and road-crossing flag between pickup food court & drop point
 async function resolveDeliveryDistance({ collegeId, vendor, deliveryAddress, config }) {
   const pickupCode = String(vendor?.foodCourt || '').toUpperCase();
   const dropId = safeStr(deliveryAddress?.id, 64);
@@ -611,29 +515,98 @@ async function resolveDeliveryDistance({ collegeId, vendor, deliveryAddress, con
   }
 
   let distanceMeters = 250;
+  let straightLineMeters = null;
+  let routeSource = 'default_estimate';
+  let pathCoords = [];
   let isEstimated = true;
-  if (
-    pickupLoc && dropLoc &&
-    Number.isFinite(Number(pickupLoc.lat)) && Number.isFinite(Number(pickupLoc.lng)) &&
-    Number.isFinite(Number(dropLoc.lat)) && Number.isFinite(Number(dropLoc.lng))
-  ) {
-    distanceMeters = walkingMeters(
-      { lat: Number(pickupLoc.lat), lng: Number(pickupLoc.lng) },
-      { lat: Number(dropLoc.lat), lng: Number(dropLoc.lng) },
-      config.walkingDistanceFactor || 1.25
-    );
-    isEstimated = false;
+
+  const pickupPt =
+    vendor?.lat != null && vendor?.lng != null
+      ? { lat: Number(vendor.lat), lng: Number(vendor.lng) }
+      : pickupLoc?.entranceLat != null && pickupLoc?.entranceLng != null
+      ? { lat: Number(pickupLoc.entranceLat), lng: Number(pickupLoc.entranceLng) }
+      : pickupLoc?.lat != null && pickupLoc?.lng != null
+      ? { lat: Number(pickupLoc.lat), lng: Number(pickupLoc.lng) }
+      : null;
+
+  const dropPt =
+    dropLoc?.entranceLat != null && dropLoc?.entranceLng != null
+      ? { lat: Number(dropLoc.entranceLat), lng: Number(dropLoc.entranceLng) }
+      : dropLoc?.lat != null && dropLoc?.lng != null
+      ? { lat: Number(dropLoc.lat), lng: Number(dropLoc.lng) }
+      : null;
+
+  if (pickupPt && dropPt && Number.isFinite(pickupPt.lat) && Number.isFinite(dropPt.lat)) {
+    // Load cached campusRoads for Dijkstra walking graph when available
+    let roads = cacheGet(`roads:${collegeId}`);
+    if (!roads) {
+      const roadSnap = await db.collection('campusRoads').where('collegeId', '==', collegeId).get();
+      roads = roadSnap.docs.map((d) => d.data());
+      cacheSet(`roads:${collegeId}`, roads, 60_000);
+    }
+
+    // Try Google Maps Routes API if configured
+    const gmKey = process.env.GOOGLE_MAPS_API_KEY || '';
+    if (gmKey) {
+      try {
+        const rr = await fetch('https://routes.googleapis.com/directions/v2:computeRoutes', {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            'X-Goog-Api-Key': gmKey,
+            'X-Goog-FieldMask': 'routes.distanceMeters,routes.duration',
+          },
+          body: JSON.stringify({
+            origin: { location: { latLng: { latitude: pickupPt.lat, longitude: pickupPt.lng } } },
+            destination: { location: { latLng: { latitude: dropPt.lat, longitude: dropPt.lng } } },
+            travelMode: 'WALK',
+          }),
+        });
+        if (rr.ok) {
+          const rj = await rr.json();
+          const m = Number(rj?.routes?.[0]?.distanceMeters);
+          if (Number.isFinite(m) && m > 0) {
+            straightLineMeters = Math.round(haversineMeters(pickupPt.lat, pickupPt.lng, dropPt.lat, dropPt.lng));
+            distanceMeters = Math.round(m);
+            routeSource = 'google_routes_walk';
+            isEstimated = false;
+            pathCoords = [pickupPt, dropPt];
+          }
+        }
+      } catch {
+        // Fallback to campus graph / haversine estimate below
+      }
+    }
+
+    if (routeSource === 'default_estimate') {
+      const route = computeWalkingRoute({
+        pickup: pickupPt,
+        drop: dropPt,
+        roads,
+        factor: config.walkingDistanceFactor || 1.25,
+      });
+      straightLineMeters = route.straightLineMeters;
+      distanceMeters = route.walkingMeters || 250;
+      routeSource = route.routeSource;
+      pathCoords = route.pathCoords;
+      isEstimated = route.isEstimated;
+    }
   } else if (dropLoc?.foodCourtDistancesM && pickupCode && dropLoc.foodCourtDistancesM[pickupCode]) {
     distanceMeters = Number(dropLoc.foodCourtDistancesM[pickupCode]);
+    routeSource = 'map_table_estimate';
     isEstimated = Boolean(dropLoc.isEstimated !== false);
   } else if (dropLoc?.nearestDistanceM) {
     distanceMeters = Number(dropLoc.nearestDistanceM);
+    routeSource = 'map_table_estimate';
     isEstimated = Boolean(dropLoc.isEstimated !== false);
   }
 
   const crossesRoad = requiresRoadCrossing(pickupLoc || { code: pickupCode, zone: vendor?.zone }, dropLoc);
   return {
     distanceMeters: Math.max(20, Math.round(distanceMeters)),
+    straightLineMeters,
+    routeSource,
+    pathCoords,
     pickupFoodCourt: pickupCode || dropLoc?.nearestFoodCourt || '',
     crossesRoad,
     isEstimated,
@@ -780,6 +753,9 @@ async function buildOrderQuote({ college, profile, vendor, rawItems, couponCode,
     serviceFee,
     totalAmount,
     distanceMeters: distInfo.distanceMeters,
+    straightLineMeters: distInfo.straightLineMeters,
+    routeSource: distInfo.routeSource,
+    pathCoords: distInfo.pathCoords,
     distanceEstimated: distInfo.isEstimated,
     pickupFoodCourt: distInfo.pickupFoodCourt,
     crossesRoad: distInfo.crossesRoad,
@@ -980,22 +956,24 @@ app.get('/api/colleges/:id/bootstrap', async (req, res) => {
     db.collection('coupons').where('collegeId', '==', collegeId).where('isActive', '==', true).get(),
   ]);
   if (!cSnap.exists) return res.status(404).json({ error: 'College not found.' });
-  const productsList = prodSnap.docs.map((d) => d.data());
-  const nonVegVendorIds = new Set(
-    productsList.filter((p) => p.isVeg === false).map((p) => p.vendorId)
-  );
-  const vendorsList = vendSnap.docs.map((d) => {
-    const v = d.data();
-    const isPureVeg = typeof v.isPureVeg === 'boolean'
-      ? v.isPureVeg && !nonVegVendorIds.has(v.id)
-      : !nonVegVendorIds.has(v.id);
-    return { ...v, isPureVeg };
-  });
+  const prodList = prodSnap.docs.map((d) => d.data());
+  const vegMap = new Map();
+  for (const p of prodList) {
+    const prev = vegMap.get(p.vendorId) || { total: 0, nonVeg: 0 };
+    prev.total += 1;
+    if (!p.isVeg) prev.nonVeg += 1;
+    vegMap.set(p.vendorId, prev);
+  }
   const payload = {
     college: cSnap.data(),
     locations: locs.filter((l) => l.isActive !== false),
-    vendors: vendorsList,
-    products: productsList,
+    vendors: vendSnap.docs.map((d) => {
+      const v = d.data();
+      const stats = vegMap.get(v.id);
+      const isPureVeg = typeof v.isPureVeg === 'boolean' ? v.isPureVeg : stats ? stats.total > 0 && stats.nonVeg === 0 : false;
+      return { ...v, isPureVeg };
+    }),
+    products: prodList,
     coupons: cpnSnap.docs.map((d) => d.data()),
   };
   cacheSet(cacheKey, payload, 30_000);
@@ -1559,21 +1537,34 @@ app.post('/api/auth/onboard', requireAuth, async (req, res) => {
     }
   }
 
-  // Check institutional email domain match & STRICTLY enforce for customers (student / faculty)
-  const domainMatches = isUniversityEmailAllowed(email, college);
-  if (['student', 'faculty'].includes(requestedRole)) {
-    const check = checkCustomerUniversityEmail(req.authUser, req.profile, college);
-    if (!check.allowed) {
+  // Strict backend university email domain enforcement for Customer (student/faculty) accounts!
+  const emailDomain = email.split('@')[1] || '';
+  const allowedDomains = Array.isArray(college.emailDomains) ? college.emailDomains : [];
+  const domainMatches =
+    allowedDomains.length > 0 &&
+    allowedDomains.some(
+      (d) => emailDomain === d.toLowerCase() || emailDomain.endsWith(`.${d.toLowerCase()}`)
+    );
+
+  if (['student', 'faculty'].includes(requestedRole) && allowedDomains.length > 0) {
+    if (!domainMatches) {
       return res.status(403).json({
-        error: check.error,
-        code: check.code,
-        allowedDomains: college.emailDomains || [],
+        error: `Access denied: ${college.name} requires an official university email (${allowedDomains.map((d) => '@' + d).join(', ')}). Your email "${email}" is not authorized.`,
+        code: 'INVALID_EMAIL_DOMAIN',
+      });
+    }
+    const emailVerified =
+      req.authUser.email_verified === true || req.profile?.emailOtpVerified === true;
+    if (!emailVerified) {
+      return res.status(403).json({
+        error: 'Please verify your university email address before completing registration.',
+        code: 'EMAIL_NOT_VERIFIED',
       });
     }
   }
 
   // Role access rule:
-  // - Customers (student / faculty) get access immediately once verified university email passes.
+  // - Verified-domain customers (student / faculty) get access immediately on first authenticated sign-in.
   // - Delivery partners and vendors stay pending until approved by the college administrator.
   // - Admin roles can only be assigned by the Super Admin.
   const verificationStatus = ['student', 'faculty'].includes(requestedRole) ? 'verified' : 'pending';
@@ -1581,7 +1572,7 @@ app.post('/api/auth/onboard', requireAuth, async (req, res) => {
     uid,
     email,
     displayName: fullName,
-    photoURL: req.profile?.photoURL || req.authUser.picture || '',
+    photoURL: req.authUser.picture || req.profile?.photoURL || '',
     collegeId,
     role: requestedRole,
     collegeIdNumber: collegeIdNumber || 'PENDING',
@@ -1644,104 +1635,8 @@ app.post('/api/auth/onboard', requireAuth, async (req, res) => {
   res.status(201).json({
     profile,
     domainMatched: domainMatches,
-    message: ['student', 'faculty'].includes(requestedRole)
-      ? `Welcome to ${college.name}! Your university email is verified.`
-      : 'Account submitted for college administrator verification.',
+    message: 'Account submitted for college administrator verification.',
   });
-});
-
-// Persist selected university for Customer, Vendor Studio, or Rider
-app.put('/api/me/college', requireAuth, async (req, res) => {
-  await ensureSeeded();
-  const uid = req.authUser.uid;
-  const collegeId = safeStr(req.body.collegeId, 64);
-  if (!collegeId) return res.status(400).json({ error: 'Select a valid university.' });
-
-  const cSnap = await db.collection('colleges').doc(collegeId).get();
-  if (!cSnap.exists) return res.status(404).json({ error: 'Selected university not found.' });
-  const college = cSnap.data();
-
-  // Enforce university email domain if caller is a student/faculty customer
-  const role = req.profile?.role;
-  if (role === 'student' || role === 'faculty') {
-    const check = checkCustomerUniversityEmail(req.authUser, req.profile, college);
-    if (!check.allowed) {
-      return res.status(403).json({
-        error: check.error,
-        code: check.code,
-        allowedDomains: college.emailDomains || [],
-      });
-    }
-  }
-
-  const ts = nowIso();
-  await db.collection('userProfiles').doc(uid).set(
-    {
-      uid,
-      email: (req.authUser.email || '').toLowerCase(),
-      displayName: req.profile?.displayName || req.authUser.name || (req.authUser.email || '').split('@')[0],
-      collegeId,
-      role: req.profile?.role || safeStr(req.body.preferredRole, 30) || 'student',
-      updatedAt: ts,
-    },
-    { merge: true }
-  );
-
-  // If user has a rider profile, switch the rider's campus & go offline safely
-  const rRef = db.collection('riders').doc(uid);
-  const rSnap = await rRef.get();
-  if (rSnap.exists && rSnap.data().collegeId !== collegeId) {
-    const firstZone = college.deliveryZones?.[0] || 'Central Campus';
-    await rRef.update({
-      collegeId,
-      currentZone: firstZone,
-      homeZone: firstZone,
-      isOnline: false,
-      isPaused: false,
-      updatedAt: ts,
-    });
-  }
-
-  res.json({ ok: true, collegeId, college });
-});
-
-// Update user profile name and profile picture (data URL or https URL)
-app.put('/api/me/profile', requireAuth, async (req, res) => {
-  const uid = req.authUser.uid;
-  const displayName = safeStr(req.body.displayName ?? req.profile?.displayName ?? req.authUser.name, 120);
-  if (!displayName) return res.status(400).json({ error: 'Display name cannot be empty.' });
-
-  const updates = {
-    displayName,
-    updatedAt: nowIso(),
-  };
-
-  if (typeof req.body.photoURL === 'string') {
-    const photo = req.body.photoURL.trim();
-    if (photo === '') {
-      updates.photoURL = '';
-    } else if (/^data:image\/(jpeg|jpg|png|webp|gif);base64,/i.test(photo)) {
-      if (photo.length > 600_000) {
-        return res.status(400).json({ error: 'Profile picture is too large. Please pick an image under 400 KB.' });
-      }
-      updates.photoURL = photo;
-    } else if (/^https:\/\//i.test(photo) && photo.length <= 1000) {
-      updates.photoURL = photo;
-    } else {
-      return res.status(400).json({ error: 'Invalid profile image format. Use JPG, PNG, or WebP.' });
-    }
-  }
-
-  await db.collection('userProfiles').doc(uid).set(
-    {
-      uid,
-      email: (req.authUser.email || '').toLowerCase(),
-      ...updates,
-    },
-    { merge: true }
-  );
-  const nextSnap = await db.collection('userProfiles').doc(uid).get();
-  res.json({ ok: true, profile: nextSnap.data() });
 });
 
 app.put('/api/me/addresses', requireAuth, async (req, res) => {
@@ -1766,6 +1661,31 @@ app.put('/api/me/addresses', requireAuth, async (req, res) => {
     updatedAt: nowIso(),
   });
   res.json({ savedAddresses });
+});
+
+app.put('/api/me/profile', requireAuth, async (req, res) => {
+  const uid = req.authUser.uid;
+  const pRef = db.collection('userProfiles').doc(uid);
+  const snap = await pRef.get();
+  if (!snap.exists) return res.status(404).json({ error: 'Profile not found.' });
+  const updates = { updatedAt: nowIso() };
+  if (req.body.displayName !== undefined) {
+    const clean = safeStr(req.body.displayName, 120);
+    if (clean.length >= 2) updates.displayName = clean;
+  }
+  if (req.body.photoURL !== undefined) {
+    const url = String(req.body.photoURL || '').trim();
+    if (url.length > 350_000) {
+      return res.status(413).json({ error: 'Profile picture is too large (max ~250 KB after compression).' });
+    }
+    if (!url || /^https:\/\//i.test(url) || /^data:image\/(jpeg|jpg|png|webp);base64,/i.test(url)) {
+      updates.photoURL = url;
+    } else {
+      return res.status(400).json({ error: 'Invalid profile picture format.' });
+    }
+  }
+  await pRef.update(updates);
+  res.json({ ok: true, profile: { ...snap.data(), ...updates } });
 });
 
 app.put('/api/me/wishlist', requireAuth, async (req, res) => {
@@ -1805,10 +1725,6 @@ app.post('/api/orders/quote', requireAuth, async (req, res) => {
       db.collection('vendors').doc(vendorId).get(),
     ]);
     if (!cSnap.exists) return res.status(404).json({ error: 'College not found.' });
-    const domainCheck = checkCustomerUniversityEmail(req.authUser, req.profile, cSnap.data());
-    if (!domainCheck.allowed) {
-      return res.status(403).json({ error: domainCheck.error, code: domainCheck.code });
-    }
     if (!vSnap.exists) return res.status(404).json({ error: 'Vendor not found.' });
     if (vSnap.data().collegeId !== collegeId) {
       return res.status(403).json({ error: 'Vendor does not belong to your college.', code: 'TENANT_VIOLATION' });
@@ -1841,12 +1757,6 @@ app.post('/api/orders', requireAuth, requireOtpVerified, async (req, res) => {
     const collegeId = isSuperAdmin(req.profile) && req.body.collegeId
       ? safeStr(req.body.collegeId, 64)
       : req.profile.collegeId;
-    const preColSnap = await db.collection('colleges').doc(collegeId).get();
-    if (!preColSnap.exists) return res.status(404).json({ error: 'College not found.' });
-    const domainCheck = checkCustomerUniversityEmail(req.authUser, req.profile, preColSnap.data());
-    if (!domainCheck.allowed) {
-      return res.status(403).json({ error: domainCheck.error, code: domainCheck.code });
-    }
 
     const idempotencyKey = safeStr(req.body.idempotencyKey, 100);
     if (idempotencyKey) {
@@ -2170,6 +2080,20 @@ app.post('/api/vendor/register', requireAuth, requireOtpVerified, async (req, re
 
   const name = safeStr(req.body.name, 120);
   if (!name) return res.status(400).json({ error: 'Shop/restaurant name is required.' });
+  const upiHandle = safeStr(req.body.upiHandle, 100);
+  if (!upiHandle || !UPI_REGEX.test(upiHandle)) {
+    return res.status(400).json({
+      error: 'A valid UPI Payout Handle is mandatory (e.g. yourshop@upi or name@okaxis).',
+      code: 'INVALID_UPI',
+    });
+  }
+  const fssaiClean = safeStr(req.body.fssaiOrLicenseRef, 30).replace(/\s+/g, '');
+  if (!FSSAI_REGEX.test(fssaiClean)) {
+    return res.status(400).json({
+      error: 'A valid 14-digit numeric FSSAI Licence Number is mandatory.',
+      code: 'INVALID_FSSAI',
+    });
+  }
   const category = ['restaurant', 'food_stall', 'bakery_cafe', 'grocery', 'stationery', 'beverages'].includes(req.body.category)
     ? req.body.category
     : 'restaurant';
@@ -2183,15 +2107,6 @@ app.post('/api/vendor/register', requireAuth, requireOtpVerified, async (req, re
     beverages: '/images/beverages.jpg',
   };
 
-  const upiHandle = safeStr(req.body.upiHandle, 100);
-  const fssaiClean = safeStr(req.body.fssaiOrLicenseRef, 80).replace(/\s+/g, '');
-  if (!isValidUpiHandle(upiHandle)) {
-    return res.status(400).json({ error: 'A valid UPI handle for payouts is required (e.g. yourshop@upi or name@okaxis).', field: 'upiHandle' });
-  }
-  if (!isValidFssaiNumber(fssaiClean)) {
-    return res.status(400).json({ error: 'A valid 14-digit FSSAI licence number is required.', field: 'fssaiOrLicenseRef' });
-  }
-
   const vendorId = genId('v');
   const ts = nowIso();
   const vendor = {
@@ -2204,10 +2119,15 @@ app.post('/api/vendor/register', requireAuth, requireOtpVerified, async (req, re
     description: safeStr(req.body.description, 400),
     imageUrl: safeStr(req.body.imageUrl, 500) || imgMap[category],
     zone: safeStr(req.body.zone || cSnap.data().deliveryZones?.[0] || 'Central Campus', 60),
+    foodCourt: safeStr(req.body.foodCourt || '', 12).toUpperCase(),
     shopAddress: safeStr(req.body.shopAddress, 200),
     operatingHours: safeStr(req.body.operatingHours || '9:00 AM – 10:00 PM', 80),
     isOpen: true,
     isFeatured: false,
+    isPureVeg: Boolean(req.body.isPureVeg),
+    profileComplete: true,
+    upiHandlePresent: true,
+    fssaiValid: true,
     rating: 5.0,
     reviewCount: 0,
     avgPrepTimeMins: safeNum(req.body.avgPrepTimeMins, 3, 90, 15),
@@ -2261,27 +2181,19 @@ app.post('/api/vendor/register', requireAuth, requireOtpVerified, async (req, re
     action: 'VENDOR_REGISTERED',
     resourceType: 'vendor',
     resourceId: vendorId,
-    details: `${name} (${category}) awaiting college approval (UPI+FSSAI provided)`,
+    details: `${name} (${category}) awaiting college approval`,
   });
 
-  res.status(201).json({
-    vendor: { ...vendor, compliance: buildVendorCompliance({ upiHandle, fssaiOrLicenseRef: fssaiClean }) },
-    message: 'Vendor application submitted for college admin approval.',
-  });
+  res.status(201).json({ vendor, message: 'Vendor application submitted for college admin approval.' });
 });
 
 app.get('/api/vendor/dashboard', requireAuth, async (req, res) => {
   const uid = req.authUser.uid;
   const requestedVendorId = safeStr(req.query.vendorId, 64);
-  const requestedCollegeId = safeStr(req.query.collegeId, 64);
   const ownedSnap = await db.collection('vendors').where('ownerId', '==', uid).get();
-  const allOwned = ownedSnap.docs
+  let vendors = ownedSnap.docs
     .map((d) => d.data())
     .sort((a, b) => (b.createdAt || '').localeCompare(a.createdAt || ''));
-
-  let vendors = requestedCollegeId
-    ? allOwned.filter((v) => v.collegeId === requestedCollegeId)
-    : allOwned;
 
   let vendor = requestedVendorId
     ? vendors.find((v) => v.id === requestedVendorId) || null
@@ -2294,27 +2206,13 @@ app.get('/api/vendor/dashboard', requireAuth, async (req, res) => {
       if (!vendors.some((x) => x.id === vendor.id)) vendors = [vendor, ...vendors];
     }
   }
-  if (!vendor) {
-    return res.json({
-      vendor: null,
-      vendors,
-      allVendorsCount: allOwned.length,
-      products: [],
-      orders: [],
-      payouts: [],
-      analytics: null,
-      compliance: null,
-    });
-  }
+  if (!vendor) return res.json({ vendor: null, vendors: [], products: [], orders: [], payouts: [], analytics: null });
 
-  const [prodSnap, ordSnap, paySnap, secSnap] = await Promise.all([
+  const [prodSnap, ordSnap, paySnap] = await Promise.all([
     db.collection('products').where('vendorId', '==', vendor.id).get(),
     db.collection('orders').where('vendorId', '==', vendor.id).get(),
     db.collection('payouts').where('partyId', '==', uid).get(),
-    db.collection('vendorSecrets').doc(vendor.id).get(),
   ]);
-
-  const compliance = buildVendorCompliance(secSnap.exists ? secSnap.data() : null);
 
   const products = prodSnap.docs.map((d) => d.data());
   const rawOrders = ordSnap.docs
@@ -2362,11 +2260,20 @@ app.get('/api/vendor/dashboard', requireAuth, async (req, res) => {
     }
   }
 
+  const secDoc = await db.collection('vendorSecrets').doc(vendor.id).get();
+  const secData = secDoc.exists ? secDoc.data() : {};
+  const upiOk = UPI_REGEX.test(String(secData.upiHandle || '').trim());
+  const fssaiOk = FSSAI_REGEX.test(String(secData.fssaiOrLicenseRef || '').replace(/\s+/g, ''));
+  const enrichedVendor = {
+    ...vendor,
+    upiHandlePresent: upiOk,
+    fssaiValid: fssaiOk,
+    profileComplete: upiOk && fssaiOk,
+  };
+
   res.json({
-    vendor: { ...vendor, compliance },
+    vendor: enrichedVendor,
     vendors,
-    allVendorsCount: allOwned.length,
-    compliance,
     products,
     orders,
     payouts: paySnap.docs.map((d) => d.data()),
@@ -2387,43 +2294,6 @@ app.get('/api/vendor/dashboard', requireAuth, async (req, res) => {
   });
 });
 
-app.put('/api/vendor/compliance', requireAuth, async (req, res) => {
-  const vendorId = safeStr(req.body.vendorId, 64);
-  const vSnap = await db.collection('vendors').doc(vendorId).get();
-  if (!vSnap.exists) return res.status(404).json({ error: 'Vendor not found.' });
-  const vendor = vSnap.data();
-  if (vendor.ownerId !== req.authUser.uid && !isCollegeAdminOf(req.profile, vendor.collegeId)) {
-    return res.status(403).json({ error: 'Not authorized to update compliance details for this shop.' });
-  }
-  const upiHandle = safeStr(req.body.upiHandle, 100);
-  const fssaiClean = safeStr(req.body.fssaiOrLicenseRef, 80).replace(/\s+/g, '');
-  if (!isValidUpiHandle(upiHandle)) {
-    return res.status(400).json({ error: 'Enter a valid UPI handle for payouts (e.g. yourshop@upi).', field: 'upiHandle' });
-  }
-  if (!isValidFssaiNumber(fssaiClean)) {
-    return res.status(400).json({ error: 'Enter a valid 14-digit FSSAI licence number.', field: 'fssaiOrLicenseRef' });
-  }
-  await db.collection('vendorSecrets').doc(vendorId).set(
-    {
-      vendorId,
-      collegeId: vendor.collegeId,
-      upiHandle,
-      fssaiOrLicenseRef: fssaiClean,
-      updatedAt: nowIso(),
-    },
-    { merge: true }
-  );
-  await writeAudit({
-    collegeId: vendor.collegeId,
-    actor: { uid: req.authUser.uid, email: req.authUser.email, role: req.profile?.role || 'vendor' },
-    action: 'VENDOR_COMPLIANCE_UPDATED',
-    resourceType: 'vendor',
-    resourceId: vendorId,
-    details: 'Updated payout UPI handle and 14-digit FSSAI licence number',
-  });
-  res.json({ ok: true, compliance: buildVendorCompliance({ upiHandle, fssaiOrLicenseRef: fssaiClean }) });
-});
-
 app.put('/api/vendor/store', requireAuth, async (req, res) => {
   const vendorId = safeStr(req.body.vendorId, 64);
   const vSnap = await db.collection('vendors').doc(vendorId).get();
@@ -2432,13 +2302,67 @@ app.put('/api/vendor/store', requireAuth, async (req, res) => {
   if (vendor.ownerId !== req.authUser.uid && !isCollegeAdminOf(req.profile, vendor.collegeId)) {
     return res.status(403).json({ error: 'Not authorized to manage this vendor.' });
   }
+
+  const secretRef = db.collection('vendorSecrets').doc(vendorId);
+  const secretSnap = await secretRef.get();
+  const secret = secretSnap.exists ? secretSnap.data() : {};
+
+  let nextUpi = secret.upiHandle || '';
+  if (req.body.upiHandle !== undefined) {
+    const cleanUpi = safeStr(req.body.upiHandle, 100);
+    if (!UPI_REGEX.test(cleanUpi)) {
+      return res.status(400).json({ error: 'Enter a valid UPI Payout Handle (e.g. shop@upi).', code: 'INVALID_UPI' });
+    }
+    nextUpi = cleanUpi;
+  }
+
+  let nextFssai = secret.fssaiOrLicenseRef || '';
+  if (req.body.fssaiOrLicenseRef !== undefined) {
+    const cleanFssai = safeStr(req.body.fssaiOrLicenseRef, 30).replace(/\s+/g, '');
+    if (!FSSAI_REGEX.test(cleanFssai)) {
+      return res.status(400).json({ error: 'FSSAI Licence Number must be exactly 14 numeric digits.', code: 'INVALID_FSSAI' });
+    }
+    nextFssai = cleanFssai;
+  }
+
+  const upiOk = UPI_REGEX.test(nextUpi);
+  const fssaiOk = FSSAI_REGEX.test(String(nextFssai).replace(/\s+/g, ''));
   const updates = {
     isOpen: safeBool(req.body.isOpen, vendor.isOpen),
     operatingHours: safeStr(req.body.operatingHours ?? vendor.operatingHours, 80),
     avgPrepTimeMins: safeNum(req.body.avgPrepTimeMins ?? vendor.avgPrepTimeMins, 3, 90, 15),
+    isPureVeg: typeof req.body.isPureVeg === 'boolean' ? req.body.isPureVeg : vendor.isPureVeg,
+    upiHandlePresent: upiOk,
+    fssaiValid: fssaiOk,
+    profileComplete: upiOk && fssaiOk,
     updatedAt: nowIso(),
   };
-  await vSnap.ref.update(updates);
+  if (req.body.foodCourt !== undefined) updates.foodCourt = safeStr(req.body.foodCourt, 12).toUpperCase();
+  if (req.body.lat !== undefined && req.body.lng !== undefined) {
+    const lat = Number(req.body.lat);
+    const lng = Number(req.body.lng);
+    if (Number.isFinite(lat) && Number.isFinite(lng) && lat >= -90 && lat <= 90 && lng >= -180 && lng <= 180) {
+      updates.lat = Math.round(lat * 1e7) / 1e7;
+      updates.lng = Math.round(lng * 1e7) / 1e7;
+    }
+  }
+
+  const batch = db.batch();
+  batch.update(vSnap.ref, updates);
+  if (req.body.upiHandle !== undefined || req.body.fssaiOrLicenseRef !== undefined) {
+    batch.set(
+      secretRef,
+      {
+        vendorId,
+        collegeId: vendor.collegeId,
+        upiHandle: nextUpi,
+        fssaiOrLicenseRef: nextFssai,
+        updatedAt: nowIso(),
+      },
+      { merge: true }
+    );
+  }
+  await batch.commit();
   res.json({ vendor: { ...vendor, ...updates } });
 });
 
@@ -2449,90 +2373,44 @@ function parseMenuOcrText(rawText = '') {
     .map((l) => l.replace(/\s+/g, ' ').trim())
     .filter((l) => l.length >= 3);
 
-  const nonVegRe = /\b(chicken|mutton|fish|egg|eggs|prawn|prawns|meat|keema|pepperoni|bacon|ham|beef|pork|non[- ]?veg|tikka chicken|tandoori chicken|butter chicken|biryani chicken)\b/i;
-  const vegHintRe = /\b(paneer|veg|vegetable|aloo|gobi|dal|chole|rajma|masala dosa|idli|vada|samosa|poha|upma|cheese|margherita|mushroom|corn)\b/i;
-  const headingRe = /^(starters?|appetizers?|mains?|main course|biryani|rice|noodles|chinese|rolls?|wraps?|sandwiches?|burgers?|pizza|snacks?|beverages?|drinks?|shakes?|coffee|tea|chai|desserts?|sweets?|breakfast|thali|combos?|grocery|essentials|stationery|sides?|soups?|breads?|roti|paratha|south indian|north indian|fast food)$/i;
-
-  // Match wide range of printed Indian menu formats:
-  // "Paneer Tikka - 160", "Veg Momos ₹90/-", "Cold Coffee Rs. 85.00", "Masala Chai 25", "1. Samosa ... Rs 20"
-  const pricePatterns = [
-    /^(.{2,70}?)\s*(?:[-:–—.=|]+|\s{1,})\s*(?:₹|rs\.?|inr|f)?\s*([0-9OoSs]{1,4})(?:\s*\/\s*-|\s*\.\s*00)?\s*$/i,
-    /^(.{2,70}?)\s+(?:₹|rs\.?|inr)\s*([0-9OoSs]{1,4})\b/i,
-  ];
+  const nonVegRe = /\b(chicken|mutton|fish|egg|eggs|prawn|prawns|meat|keema|pepperoni|bacon|ham|beef|pork|non[- ]?veg)\b/i;
+  const headingRe = /^(starters?|appetizers?|mains?|main course|biryani|rice|noodles|chinese|rolls?|wraps?|sandwiches?|burgers?|pizza|snacks?|beverages?|drinks?|shakes?|coffee|tea|chai|desserts?|sweets?|breakfast|thali|combos?|grocery|essentials|stationery|sides?)$/i;
+  const priceLineRe = /^(.{2,65}?)\s*(?:[-:–—.|]+|\s)\s*(?:₹|rs\.?|inr)?\s*(\d{2,4})(?:\s*\/-|\s*\.00)?\s*$/i;
 
   let currentCategory = 'Specials';
   const items = [];
   const seen = new Set();
 
-  for (const rawLine of lines) {
-    const cleaned = rawLine
-      .replace(/[|•·▪︎*]+/g, ' ')
-      .replace(/\s*\((?:v|veg)\)\s*/gi, ' [VEG] ')
-      .replace(/\s*\((?:nv|non[- ]?veg)\)\s*/gi, ' [NONVEG] ')
-      .trim();
+  for (const line of lines) {
+    const cleaned = line.replace(/[|•·▪︎*]+/g, ' ').trim();
     if (!cleaned) continue;
-
-    const headingClean = cleaned.replace(/[:\-–—]/g, '').replace(/\[(?:NON)?VEG\]/g, '').trim();
-    if (headingClean.length <= 28 && headingRe.test(headingClean)) {
+    const headingClean = cleaned.replace(/[:\-–—]/g, '').trim();
+    if (headingClean.length <= 24 && headingRe.test(headingClean)) {
       currentCategory = headingClean.replace(/\b\w/g, (c) => c.toUpperCase());
       continue;
     }
-
-    let match = null;
-    for (const re of pricePatterns) {
-      match = cleaned.match(re);
-      if (match) break;
-    }
-    if (!match) continue;
-
-    const isExplicitNonVeg = /\[NONVEG\]/i.test(cleaned);
-    const isExplicitVeg = /\[VEG\]/i.test(cleaned);
-
-    const name = match[1]
-      .replace(/\[(?:NON)?VEG\]/gi, '')
-      .replace(/[.\-–—:=]+$/g, '')
-      .replace(/^\d+[.)]\s*/, '')
-      .replace(/\s+/g, ' ')
-      .trim();
-
-    // Fix common OCR digit confusions in price token
-    const rawDigits = String(match[2] || '')
-      .replace(/[Oo]/g, '0')
-      .replace(/[Ss]/g, '5');
-    const price = Number(rawDigits);
-
-    if (name.length < 2 || /[0-9]{5,}/.test(name)) continue;
-    if (/^(gst|tax|total|subtotal|phone|call|mob|whatsapp|address|menu|open|hours|fssai|upi|table|page|no\.)$/i.test(name)) continue;
-    if (!Number.isFinite(price) || price < 5 || price > 9999) continue;
-
+    const m = cleaned.match(priceLineRe);
+    if (!m) continue;
+    const name = m[1].replace(/[.\-–—:]+$/g, '').replace(/^\d+[.)]\s*/, '').trim();
+    const price = Number(m[2]);
+    if (name.length < 2 || !Number.isFinite(price) || price < 5 || price > 9999) continue;
     const key = name.toLowerCase();
     if (seen.has(key)) continue;
     seen.add(key);
 
     let category = currentCategory;
-    if (/coffee|tea|chai|lassi|shake|juice|soda|cola|mojito|drink|smoothie|lemonade/i.test(name)) category = 'Beverages';
-    else if (/biryani|pulao|thali|rice|paneer|dal|curry|masala|kadai|korma|roti|naan|paratha/i.test(name)) category = 'Meals & Biryani';
-    else if (/momo|fries|sandwich|burger|maggi|wrap|roll|puff|samosa|vada|pav|pizza|pasta|noodle|manchurian/i.test(name)) category = 'Snacks';
-    else if (/cake|pastry|brownie|cookie|muffin|donut|ice cream|gulab jamun|dessert/i.test(name)) category = 'Bakery & Desserts';
+    if (/coffee|tea|chai|lassi|shake|juice|soda|cola|mojito|drink/i.test(name)) category = 'Beverages';
+    else if (/biryani|pulao|thali|rice|paneer|dal|curry/i.test(name)) category = 'Meals & Biryani';
+    else if (/momo|fries|sandwich|burger|maggi|wrap|roll|puff|samosa/i.test(name)) category = 'Snacks';
     else if (/notebook|pen|pencil|calc|highlighter|marker|diary|scale/i.test(name)) category = 'Stationery';
-
-    const isVeg = isExplicitNonVeg
-      ? false
-      : isExplicitVeg
-      ? true
-      : nonVegRe.test(name)
-      ? false
-      : vegHintRe.test(name)
-      ? true
-      : true;
 
     items.push({
       name: name.slice(0, 100),
       category,
       description: `Freshly added from uploaded menu (${category}).`,
-      price: Math.round(price),
+      price,
       facultyPrice: Math.max(5, Math.round(price * 0.92)),
-      isVeg,
+      isVeg: !nonVegRe.test(name),
       prepTimeMins: category === 'Beverages' ? 8 : 15,
     });
     if (items.length >= 40) break;
@@ -2549,22 +2427,22 @@ app.post('/api/vendor/menu-from-image', requireAuth, async (req, res) => {
     return res.status(403).json({ error: 'Not authorized to scan menu for this vendor.' });
   }
 
-  const rawImage = String(req.body.imageBase64 || '');
-  const imageBase64 = rawImage.replace(/^data:image\/[a-zA-Z0-9+.-]+;base64,/, '');
-  const mimeMatch = rawImage.match(/^data:(image\/[a-zA-Z0-9+.-]+);base64,/i);
-  const mimeType = safeStr(mimeMatch?.[1] || req.body.mimeType || 'image/jpeg', 40);
+  const imageBase64 = String(req.body.imageBase64 || '').replace(/^data:image\/[a-zA-Z0-9+.-]+;base64,/, '');
+  const mimeType = safeStr(req.body.mimeType || 'image/jpeg', 40).toLowerCase();
+  const allowedMimes = ['image/jpeg', 'image/jpg', 'image/png', 'image/webp'];
+  if (imageBase64.length > 0) {
+    if (!allowedMimes.includes(mimeType)) {
+      return res.status(400).json({ error: 'Unsupported image format. Please upload a JPG, PNG, or WebP menu photo.' });
+    }
+    const approxBytes = Math.floor((imageBase64.length * 3) / 4);
+    if (approxBytes > 6 * 1024 * 1024) {
+      return res.status(413).json({ error: 'Image is too large (max 6 MB after compression). Please crop or pick a smaller photo.' });
+    }
+  }
   const ocrText = String(req.body.ocrText || '').slice(0, 15000);
 
-  if (imageBase64.length === 0 && ocrText.trim().length === 0) {
-    return res.status(400).json({ error: 'Upload a menu photo or paste menu text to scan.' });
-  }
-  if (imageBase64.length > 9_000_000) {
-    return res.status(413).json({ error: 'Image is too large even after compression. Please choose a smaller photo (< 6 MB).' });
-  }
-
-  // Use Gemini 2.5 Flash Vision when GEMINI_API_KEY is configured (strictly backend-only!)
+  // Use Gemini 2.5 Flash Vision when GEMINI_API_KEY is configured
   const geminiKey = process.env.GEMINI_API_KEY || process.env.GOOGLE_API_KEY || '';
-  let geminiError = '';
   if (geminiKey && imageBase64.length > 100) {
     try {
       const apiRes = await fetch(
@@ -2590,7 +2468,7 @@ app.post('/api/vendor/menu-from-image', requireAuth, async (req, res) => {
       if (apiRes.ok) {
         const payload = await apiRes.json();
         const raw = payload?.candidates?.[0]?.content?.parts?.[0]?.text || '[]';
-        const parsed = JSON.parse(raw.replace(/^```json\s*/i, '').replace(/```\s*$/i, '').trim());
+        const parsed = JSON.parse(raw);
         if (Array.isArray(parsed)) {
           const items = parsed
             .slice(0, 40)
@@ -2604,15 +2482,10 @@ app.post('/api/vendor/menu-from-image', requireAuth, async (req, res) => {
               isVeg: x.isVeg !== false,
               prepTimeMins: Math.round(safeNum(x.prepTimeMins, 2, 90, 15)),
             }));
-          return res.json({ engine: 'gemini-vision', geminiConfigured: true, items });
+          return res.json({ engine: 'gemini-vision', items });
         }
-        geminiError = 'AI returned an unexpected format.';
-      } else {
-        geminiError = `AI Vision returned HTTP ${apiRes.status}. Falling back to OCR parser.`;
-        console.error('Gemini Vision HTTP error:', apiRes.status);
       }
     } catch (err) {
-      geminiError = `AI Vision unavailable (${err.message}). Falling back to OCR parser.`;
       console.error('Gemini Vision menu parse fallback:', err.message);
     }
   }
@@ -2622,7 +2495,6 @@ app.post('/api/vendor/menu-from-image', requireAuth, async (req, res) => {
   return res.json({
     engine: 'ocr-parser',
     geminiConfigured: Boolean(geminiKey),
-    warning: geminiError || (!geminiKey ? 'Using built-in OCR scanner. Add GEMINI_API_KEY on Cloud Run for AI Vision accuracy on handwritten/stylized menus.' : ''),
     items,
   });
 });
@@ -2789,14 +2661,17 @@ app.post('/api/vendor/orders/:id/action', requireAuth, async (req, res) => {
   const ts = nowIso();
   if (action === 'accept') {
     if (order.status !== 'placed') return res.status(400).json({ error: 'Order is no longer awaiting acceptance.' });
-    // Enforce payout UPI + 14-digit FSSAI compliance before accepting new orders
-    const vSecSnap = await db.collection('vendorSecrets').doc(order.vendorId).get();
-    const compliance = buildVendorCompliance(vSecSnap.exists ? vSecSnap.data() : null);
-    if (!compliance.ready) {
+    // Enforce mandatory UPI Payout Handle & 14-digit FSSAI even on existing legacy shops
+    const secSnap = await db.collection('vendorSecrets').doc(order.vendorId).get();
+    const sec = secSnap.exists ? secSnap.data() : {};
+    const upiOk = UPI_REGEX.test(String(sec.upiHandle || '').trim());
+    const fssaiOk = FSSAI_REGEX.test(String(sec.fssaiOrLicenseRef || '').replace(/\s+/g, ''));
+    if (!upiOk || !fssaiOk) {
       return res.status(400).json({
-        error: 'Complete your UPI handle and 14-digit FSSAI licence number in Vendor Studio before accepting new orders.',
-        code: 'COMPLIANCE_REQUIRED',
-        compliance,
+        error: 'Complete your shop profile before accepting orders: add a valid UPI Payout Handle and 14-digit FSSAI Licence Number.',
+        code: 'COMPLETE_VENDOR_PROFILE',
+        missingUpi: !upiOk,
+        missingFssai: !fssaiOk,
       });
     }
     await snap.ref.update({
@@ -2918,16 +2793,13 @@ app.get('/api/rider/dashboard', requireAuth, async (req, res) => {
     db.collection('payouts').where('partyId', '==', uid).get(),
   ]);
   const rider = rSnap.exists ? rSnap.data() : null;
-  const scopedCollegeId = safeStr(req.query.collegeId, 64) || rider?.collegeId || req.profile?.collegeId || '';
   const now = Date.now();
   const requests = dspSnap.docs
     .map((d) => d.data())
     .filter((r) => new Date(r.expiresAt).getTime() > now)
-    .filter((r) => !scopedCollegeId || r.collegeId === scopedCollegeId)
     .sort((a, b) => (b.createdAt || '').localeCompare(a.createdAt || ''));
   const orders = ordSnap.docs
     .map((d) => sanitizeOrderForCaller(d.data(), req.profile))
-    .filter((o) => !scopedCollegeId || o.collegeId === scopedCollegeId)
     .sort((a, b) => (b.createdAt || '').localeCompare(a.createdAt || ''));
   res.json({
     rider,
@@ -3113,6 +2985,38 @@ app.put('/api/rider/home-zone', requireAuth, async (req, res) => {
   if (!rSnap.exists) return res.status(404).json({ error: 'Delivery partner profile not found.' });
   await rRef.update({ homeZone, currentZone: homeZone, updatedAt: nowIso() });
   res.json({ ok: true, homeZone });
+});
+
+app.put('/api/rider/location', requireAuth, async (req, res) => {
+  const uid = req.authUser.uid;
+  const lat = Number(req.body.lat);
+  const lng = Number(req.body.lng);
+  if (!Number.isFinite(lat) || !Number.isFinite(lng) || lat < -90 || lat > 90 || lng < -180 || lng > 180) {
+    return res.status(400).json({ error: 'Valid GPS coordinates (lat, lng) required.' });
+  }
+  const rRef = db.collection('riders').doc(uid);
+  const rSnap = await rRef.get();
+  if (!rSnap.exists) return res.status(404).json({ error: 'Delivery partner profile not found.' });
+  const loc = {
+    lat: Math.round(lat * 1e6) / 1e6,
+    lng: Math.round(lng * 1e6) / 1e6,
+    accuracy: safeNum(req.body.accuracy, 0, 5000, 0),
+    heading: safeNum(req.body.heading, 0, 360, 0),
+    updatedAt: nowIso(),
+  };
+  await rRef.update({ liveLocation: loc, lastHeartbeatAt: loc.updatedAt, updatedAt: loc.updatedAt });
+  const ordSnap = await db.collection('orders').where('riderId', '==', uid).get();
+  const activeDocs = ordSnap.docs.filter((d) =>
+    ['rider_assigned', 'picked_up', 'out_for_delivery', 'accepted', 'preparing', 'ready_for_pickup'].includes(d.data().status)
+  );
+  if (activeDocs.length > 0) {
+    const batch = db.batch();
+    for (const d of activeDocs) {
+      batch.update(d.ref, { riderLocation: loc, updatedAt: loc.updatedAt });
+    }
+    await batch.commit();
+  }
+  res.json({ ok: true, liveLocation: loc, updatedOrders: activeDocs.length });
 });
 
 app.post('/api/rider/orders/:id/deliver', requireAuth, async (req, res) => {
@@ -3773,10 +3677,26 @@ app.put('/api/admin/locations/:id/pin', requireAuth, async (req, res) => {
   const updates = {
     lat: Math.round(lat * 1e7) / 1e7,
     lng: Math.round(lng * 1e7) / 1e7,
+    verificationStatus: ['verified', 'pending_verification', 'needs_review'].includes(req.body.verificationStatus)
+      ? req.body.verificationStatus
+      : 'verified',
+    coordinateSource: safeStr(req.body.coordinateSource || 'admin_verified', 60),
+    isEstimated: false,
     gpsPinnedAt: nowIso(),
     gpsPinnedBy: req.authUser.email,
     updatedAt: nowIso(),
   };
+  if (req.body.entranceLat !== undefined && req.body.entranceLng !== undefined) {
+    const eLat = Number(req.body.entranceLat);
+    const eLng = Number(req.body.entranceLng);
+    if (Number.isFinite(eLat) && Number.isFinite(eLng) && eLat >= -90 && eLat <= 90 && eLng >= -180 && eLng <= 180) {
+      updates.entranceLat = Math.round(eLat * 1e7) / 1e7;
+      updates.entranceLng = Math.round(eLng * 1e7) / 1e7;
+    }
+  }
+  if (req.body.deliveryPoint !== undefined) {
+    updates.deliveryPoint = safeStr(req.body.deliveryPoint, 120);
+  }
   await lRef.update(updates);
   await writeAudit({
     collegeId: loc.collegeId,
@@ -3784,9 +3704,52 @@ app.put('/api/admin/locations/:id/pin', requireAuth, async (req, res) => {
     action: 'LOCATION_GPS_PINNED',
     resourceType: 'campusLocation',
     resourceId: locId,
-    details: `Pinned ${loc.name} to (${updates.lat}, ${updates.lng})`,
+    details: `Pinned ${loc.name} to (${updates.lat}, ${updates.lng}) [${updates.coordinateSource}]`,
   });
   res.json({ ok: true, location: { ...loc, ...updates } });
+});
+
+app.get('/api/campus-map/:collegeId/roads', async (req, res) => {
+  const collegeId = safeStr(req.params.collegeId, 64);
+  const key = `roads:${collegeId}`;
+  let roads = cacheGet(key);
+  if (!roads) {
+    const snap = await db.collection('campusRoads').where('collegeId', '==', collegeId).get();
+    roads = snap.docs.map((d) => d.data());
+    cacheSet(key, roads, 60_000);
+  }
+  res.json({ roads });
+});
+
+app.post('/api/admin/roads', requireAuth, async (req, res) => {
+  const collegeId = isSuperAdmin(req.profile) ? safeStr(req.body.collegeId, 64) : req.profile?.collegeId;
+  if (!isCollegeAdminOf(req.profile, collegeId)) {
+    return res.status(403).json({ error: 'Admin access required.' });
+  }
+  const coords = Array.isArray(req.body.coordinates)
+    ? req.body.coordinates
+        .filter((c) => Number.isFinite(Number(c?.lat)) && Number.isFinite(Number(c?.lng)))
+        .map((c) => ({ lat: Math.round(Number(c.lat) * 1e7) / 1e7, lng: Math.round(Number(c.lng) * 1e7) / 1e7 }))
+    : [];
+  if (coords.length < 2) {
+    return res.status(400).json({ error: 'Provide at least 2 valid coordinate points for a campus road segment.' });
+  }
+  const id = genId('rd');
+  const road = {
+    id,
+    collegeId,
+    name: safeStr(req.body.name || 'Campus Path', 100),
+    roadType: ['pedestrian', 'internal_road', 'main_road_crossing', 'bicycle'].includes(req.body.roadType)
+      ? req.body.roadType
+      : 'pedestrian',
+    accessStatus: ['open', 'restricted', 'closed'].includes(req.body.accessStatus) ? req.body.accessStatus : 'open',
+    coordinates: coords,
+    createdAt: nowIso(),
+    createdBy: req.authUser.email,
+  };
+  await db.collection('campusRoads').doc(id).set(road);
+  cacheDelPrefix(`roads:${collegeId}`);
+  res.status(201).json({ road });
 });
 
 // Recalculate real walking distances from GPS-pinned food courts F1-F8 to every pinned delivery point
@@ -4360,6 +4323,7 @@ const ALLOWED_APKS = new Set([
   'CampusKart-Customer.apk',
   'CampusKart-Rider.apk',
   'CampusKart-Vendor.apk',
+  'CampusKart-SuperAdmin.apk',
 ]);
 app.get('/downloads/:file', (req, res, next) => {
   const file = path.basename(String(req.params.file || ''));

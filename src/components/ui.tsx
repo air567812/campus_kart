@@ -3,29 +3,30 @@ import { Moon, Sun, X, ShoppingBag, Bike, Store, ShieldCheck, Home, Download } f
 import { humanizeStatus, statusBadgeTone } from '../lib/format';
 import { useCampusKart } from '../lib/store';
 
-export function BrandMark({ size = 'md', subtitle }: { size?: 'sm' | 'md' | 'lg'; subtitle?: string }) {
+export function BrandMark({
+  size = 'md',
+  subtitle,
+  onClick,
+}: {
+  size?: 'sm' | 'md' | 'lg';
+  subtitle?: string;
+  onClick?: () => void;
+}) {
   const { navigate } = useCampusKart();
   const box = size === 'sm' ? 'h-8 w-8 rounded-xl' : size === 'lg' ? 'h-12 w-12 rounded-2xl' : 'h-10 w-10 rounded-xl';
   const text = size === 'sm' ? 'text-base' : size === 'lg' ? 'text-2xl' : 'text-lg';
   return (
     <button
       type="button"
-      onClick={() => {
-        try {
-          sessionStorage.setItem('ck_hub_via_logo', '1');
-        } catch {
-          // ignore storage errors
-        }
-        navigate('/');
-      }}
-      className="flex items-center gap-2.5 select-none text-left cursor-pointer transition hover:opacity-85 active:scale-[0.98] shrink-0"
-      title="Go to CampusKart Hub"
-      aria-label="Go to CampusKart Hub"
+      onClick={onClick || (() => navigate('/'))}
+      className="flex items-center gap-2.5 select-none text-left cursor-pointer group focus:outline-none"
+      title="Return to CampusKart Hub"
+      aria-label="CampusKart Hub"
     >
-      <div className={`${box} bg-gradient-to-br from-orange-500 to-rose-600 flex items-center justify-center shadow-lg shadow-orange-500/25 shrink-0`}>
+      <div className={`${box} bg-gradient-to-br from-orange-500 to-rose-600 flex items-center justify-center shadow-sm shrink-0 group-hover:opacity-95 transition`}>
         <ShoppingBag className={size === 'sm' ? 'h-4 w-4 text-white' : size === 'lg' ? 'h-6 w-6 text-white' : 'h-5 w-5 text-white'} strokeWidth={2.5} />
       </div>
-      <div className="leading-tight">
+      <div className="leading-tight min-w-0">
         <div className={`${text} font-extrabold tracking-tight text-slate-900 dark:text-white`}>
           Campus<span className="text-orange-500">Kart</span>
         </div>
@@ -142,33 +143,44 @@ export function ThemeToggle() {
 }
 
 export function EcosystemNavBar() {
-  const { route, navigate, profile } = useCampusKart();
-  const isLockedRole =
-    profile?.role === 'vendor' ||
-    profile?.role === 'delivery_partner' ||
-    profile?.role === 'super_admin' ||
-    profile?.role === 'college_admin';
-  // Never show CampusKart Hub or cross-app switcher inside Vendor Studio, Rider, or Admin Portal
-  if (
-    route.startsWith('/vendor') ||
-    route.startsWith('/rider') ||
-    route.startsWith('/admin') ||
-    isLockedRole
-  ) {
-    return null;
+  const { route, navigate, profile, authUser } = useCampusKart();
+  const role = profile?.role;
+  const isSuper = role === 'super_admin';
+  const isCollegeAdmin = role === 'college_admin';
+
+  // Only show applications authorized for the current user (never show cross-role tabs inside standalone role apps)
+  const links: { path: string; label: string; icon: any }[] = [{ path: '/', label: 'Hub', icon: Home }];
+  if (authUser && profile) {
+    if (isSuper || role === 'student' || role === 'faculty') {
+      links.push({ path: '/app', label: 'Customer', icon: ShoppingBag });
+    }
+    if (isSuper || role === 'delivery_partner') {
+      links.push({ path: '/rider', label: 'Rider', icon: Bike });
+    }
+    if (isSuper || role === 'vendor') {
+      links.push({ path: '/vendor', label: 'Vendor', icon: Store });
+    }
+    if (isSuper || isCollegeAdmin) {
+      links.push({ path: '/admin', label: 'College Admin', icon: ShieldCheck });
+    }
+    if (isSuper) {
+      links.push({ path: '/super-admin', label: 'Super Admin', icon: ShieldCheck });
+    }
   }
-  const links = [
-    { path: '/', label: 'Hub', icon: Home },
-    { path: '/app', label: 'Customer', icon: ShoppingBag },
-    { path: '/rider', label: 'Rider', icon: Bike },
-    { path: '/vendor', label: 'Vendor', icon: Store },
-    { path: '/admin', label: 'Admin', icon: ShieldCheck },
-    { path: '/downloads', label: 'Download App', icon: Download },
-  ];
+  if (route === '/' || route.startsWith('/downloads')) {
+    links.push({ path: '/downloads', label: 'Download APKs', icon: Download });
+  }
+  if (links.length <= 1) return null;
+
   return (
     <div className="hidden lg:flex items-center gap-1 rounded-2xl border border-slate-200/80 dark:border-slate-800 bg-slate-100/80 dark:bg-slate-900 p-1">
       {links.map((l) => {
-        const active = l.path === '/' ? route === '/' : route.startsWith(l.path);
+        const active =
+          l.path === '/'
+            ? route === '/'
+            : l.path === '/admin'
+            ? route.startsWith('/admin')
+            : route.startsWith(l.path);
         const Icon = l.icon;
         return (
           <button
@@ -186,6 +198,42 @@ export function EcosystemNavBar() {
         );
       })}
     </div>
+  );
+}
+
+export function ConfirmDialog({
+  open,
+  title,
+  message,
+  confirmLabel = 'Confirm',
+  cancelLabel = 'Cancel',
+  variant = 'danger',
+  onConfirm,
+  onCancel,
+}: {
+  open: boolean;
+  title: string;
+  message: string;
+  confirmLabel?: string;
+  cancelLabel?: string;
+  variant?: 'danger' | 'primary';
+  onConfirm: () => void;
+  onCancel: () => void;
+}) {
+  return (
+    <Modal open={open} onClose={onCancel} title={title} maxWidth="max-w-sm">
+      <div className="space-y-4">
+        <p className="text-sm text-slate-600 dark:text-slate-300 leading-relaxed">{message}</p>
+        <div className="flex items-center justify-end gap-2 pt-1">
+          <Button variant="outline" size="sm" onClick={onCancel}>
+            {cancelLabel}
+          </Button>
+          <Button variant={variant} size="sm" onClick={onConfirm}>
+            {confirmLabel}
+          </Button>
+        </div>
+      </div>
+    </Modal>
   );
 }
 

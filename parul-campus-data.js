@@ -69,6 +69,11 @@ function loc(code, type, name, zone, opts = {}) {
     isEstimated: true,
     lat: opts.lat ?? null,
     lng: opts.lng ?? null,
+    entranceLat: opts.entranceLat ?? null,
+    entranceLng: opts.entranceLng ?? null,
+    deliveryPoint: opts.deliveryPoint || `${code} Main Entrance`,
+    verificationStatus: opts.lat != null && opts.lng != null ? 'verified' : 'pending_verification',
+    coordinateSource: opts.lat != null && opts.lng != null ? 'admin_verified' : 'unverified_awaiting_google_earth',
     notes: opts.notes || '',
   };
 }
@@ -172,13 +177,56 @@ export const PARUL_LOCATIONS = [
   loc('H32', 'hostel', 'Atal Bhawan B', Z5, { floors: ['Ground', '1st', '2nd', '3rd', '4th'], nearestFC: 'F4', nearestM: 180, secondFC: 'F8', secondM: 650, d: { F4: 180, F8: 650 } }),
   loc('H33', 'hostel', 'Azad Bhawan A', Z5, { floors: ['Ground', '1st', '2nd', '3rd', '4th'], nearestFC: 'F4', nearestM: 310, secondFC: 'F8', secondM: 410, d: { F4: 310, F8: 410 } }),
   loc('H34', 'hostel', 'Tagore Bhawan C', Z5, { floors: ['Ground', '1st', '2nd', '3rd', '4th'], nearestFC: 'F4', nearestM: 250, secondFC: 'F8', secondM: 600, d: { F4: 250, F8: 600 } }),
+
+  // Administrative Blocks C1, C3–C5 (C2 already above)
+  loc('C1', 'admin_block', 'Student Section, Scholarship, Account, Central Library & Exam Section', Z1, { blocks: ['Harmony Hall', 'West Hall', 'Central Library', 'Exam Section'], floors: ['Ground', '1st', '2nd'] }),
+  loc('C3', 'admin_block', 'Centre of International Relations & Research, Student Welfare, Alumni & PIERC', Z1, { blocks: ['East Hall', 'PIERC', 'Internship Cell'], floors: ['Ground', '1st', '2nd'] }),
+  loc('C4', 'admin_block', 'HR & Administration, Doctoral Studies & Cultural Affairs', Z5, { blocks: ['HR & Admin'], floors: ['Ground', '1st', '2nd'] }),
+  loc('C5', 'admin_block', 'Office of the Hostel Superintendent & Chief Rector', Z3, { blocks: ['Hostel Superintendent Office'], floors: ['Ground', '1st'] }),
+
+  // Hospitals E1–E5
+  loc('E1', 'hospital', 'Parul Ayurved Hospital', Z1, { floors: ['Ground', '1st', '2nd'] }),
+  loc('E2', 'hospital', 'Parul Sevashram Hospital', Z1, { floors: ['Ground', '1st', '2nd', '3rd', '4th'] }),
+  loc('E3', 'hospital', 'Khemdas Ayurved Hospital', Z5, { floors: ['Ground', '1st', '2nd'] }),
+  loc('E4', 'hospital', 'Parul Institute of Homoeopathy & Research Hospital', Z5, { floors: ['Ground', '1st', '2nd'] }),
+  loc('E5', 'hospital', 'Jawaharlal Nehru Homoeopathic Medical College Hospital', Z2, { crossesRoad: true, floors: ['Ground', '1st', '2nd'], notes: 'Across the main road — route includes road crossing.' }),
+
+  // Parking P1–P8 (P4 doubles as Pick and Drop Point)
+  loc('P1', 'parking', "Visitor's Parking", Z1, { floors: ['Ground'] }),
+  loc('P2', 'parking', 'Staff 2-Wheeler Parking', Z1, { floors: ['Ground'] }),
+  loc('P3', 'parking', 'Student 2-Wheeler Parking', Z2, { crossesRoad: true, floors: ['Ground'], notes: 'Across the main road beside Exit/Entry corridor.' }),
+  loc('P4', 'pickup_point', 'Bus Parking / Pick and Drop Point (P4)', Z4, { floors: ['Ground'], deliveryPoint: 'P4 Pick & Drop Bay' }),
+  loc('P5', 'parking', 'Staff 4-Wheeler Parking (P5)', Z5, { floors: ['Ground'] }),
+  loc('P6', 'parking', 'Staff 4-Wheeler Parking (P6)', Z5, { floors: ['Ground'] }),
+  loc('P7', 'parking', 'Staff 4-Wheeler Parking (P7)', Z5, { floors: ['Ground'] }),
+  loc('P8', 'parking', 'Staff 4-Wheeler Parking (P8)', Z3, { floors: ['Ground'] }),
+
+  // Sports Grounds G1–G10
+  loc('G1', 'sports_ground', 'Sports Ground G1', Z1, { floors: ['Ground'] }),
+  loc('G2', 'sports_ground', 'Sports Ground G2', Z4, { floors: ['Ground'] }),
+  loc('G3', 'sports_ground', 'Multi-Purpose / Football Ground (G3)', Z1, { floors: ['Ground'] }),
+  loc('G4', 'sports_ground', 'Sports Ground G4', Z3, { floors: ['Ground'] }),
+  loc('G5', 'sports_ground', 'Sports Ground G5', Z4, { floors: ['Ground'] }),
+  loc('G6', 'sports_ground', 'Sports Ground G6 (North)', Z5, { floors: ['Ground'] }),
+  loc('G7', 'sports_ground', 'Multi-Purpose Ground (G7)', Z4, { floors: ['Ground'] }),
+  loc('G8', 'sports_ground', 'Sports Ground G8', Z4, { floors: ['Ground'] }),
+  loc('G9', 'sports_ground', 'Sports Ground G9', Z4, { floors: ['Ground'] }),
+  loc('G10', 'sports_ground', 'Sports Ground G10', Z4, { floors: ['Ground'] }),
+
+  // Additional Campus Landmarks from Official Map
+  loc('B1', 'bank', 'Central Bank of India / Industry Collaborations & Placement Cell', Z2, { crossesRoad: true, floors: ['Ground'], notes: 'Across the main road near Entry Gate.' }),
+  loc('TS', 'transport', 'Transport Services Office (TS)', Z1, { floors: ['Ground'], deliveryPoint: 'Transport Office Window' }),
+  loc('T', 'temple', 'Campus Temple (T)', Z1, { floors: ['Ground'] }),
+  loc('STP', 'utility', 'Sewage Treatment Plant (STP)', Z4, { floors: ['Ground'] }),
+  loc('PU-EQUESTRIAN', 'sports_ground', "PU's Equestrian Horse Riding Arena", Z4, { floors: ['Ground'] }),
+  loc('V1', 'security', 'Security Office (V1)', Z1, { floors: ['Ground'] }),
 ];
 
 /**
  * Determine if moving between a pickup food court and delivery point crosses the main road.
  */
 export function requiresRoadCrossing(pickupLoc, dropLoc) {
-  const across = new Set(['A19', 'A20', 'A21', 'H30', 'H31', 'F5', 'F6']);
+  const across = new Set(['A19', 'A20', 'A21', 'H30', 'H31', 'F5', 'F6', 'E5', 'P3', 'B1']);
   const pCode = String(pickupLoc?.code || '').toUpperCase();
   const dCode = String(dropLoc?.code || '').toUpperCase();
   const pAcross = Boolean(pickupLoc?.crossesRoad || across.has(pCode) || pickupLoc?.zone === Z2);

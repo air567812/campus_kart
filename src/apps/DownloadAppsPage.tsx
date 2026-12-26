@@ -4,8 +4,8 @@ import {
   ShoppingBag,
   Bike,
   Store,
-  Smartphone,
   ShieldCheck,
+  Smartphone,
   CheckCircle2,
   ArrowRight,
   Mail,
@@ -18,8 +18,8 @@ const APKS = [
   {
     name: 'CampusKart Customer App',
     pkg: 'in.campuskart.customer',
-    version: 'v1.2.0',
-    size: '49 KB',
+    version: 'v1.3.0',
+    size: 'Android 7–15',
     audience: 'Students & Faculty',
     href: '/downloads/CampusKart-Customer.apk',
     previewRoute: '/app',
@@ -27,17 +27,17 @@ const APKS = [
     btnVariant: 'primary' as const,
     icon: ShoppingBag,
     highlights: [
-      'Separate Student & Faculty login flows',
-      'Hostel, block, room & academic building picker',
-      'Live 8-step order tracking & Delivery OTP',
-      'Edge-to-edge mobile fit (Android 7.0 – 15)',
+      'Dedicated Customer login with university email check',
+      'Pure Veg shops + Veg / Non-Veg switch everywhere',
+      'Order Again, Campus Map & single Profile tab',
+      'Pull-to-refresh & live delivery tracking',
     ],
   },
   {
     name: 'CampusKart Delivery Partner',
     pkg: 'in.campuskart.rider',
-    version: 'v1.2.0',
-    size: '61 KB',
+    version: 'v1.3.0',
+    size: 'Android 7–15',
     audience: 'Student Riders & Staff',
     href: '/downloads/CampusKart-Rider.apk',
     previewRoute: '/rider',
@@ -45,17 +45,17 @@ const APKS = [
     btnVariant: 'emerald' as const,
     icon: Bike,
     highlights: [
-      'Go Online / Pause duty during free hours',
-      'Smart zone-matched dispatch requests',
-      'Pickup & Delivery OTP confirmation',
-      'Earnings wallet, payouts & SOS safety alert',
+      'Dedicated Rider login (no Customer/Vendor tabs)',
+      'Live GPS broadcasting while online',
+      'Interactive campus pickup/drop map & OTP handover',
+      'Earnings wallet, SOS & pull-to-refresh',
     ],
   },
   {
     name: 'CampusKart Vendor Studio',
     pkg: 'in.campuskart.vendor',
-    version: 'v1.2.0',
-    size: '41 KB',
+    version: 'v1.3.0',
+    size: 'Android 7–15',
     audience: 'Restaurants, Stalls & Shops',
     href: '/downloads/CampusKart-Vendor.apk',
     previewRoute: '/vendor',
@@ -63,10 +63,28 @@ const APKS = [
     btnVariant: 'indigo' as const,
     icon: Store,
     highlights: [
-      'Sign in with any personal or business email ID',
-      'Add one or multiple shops (+ Add Shop)',
-      'Scan menu photo to auto-build orderable menu',
-      'Live order queue, Pickup OTP & sales charts',
+      'Dedicated Vendor login with own email ID',
+      'Mandatory UPI handle & 14-digit FSSAI validation',
+      'Compressed Camera/Gallery Add Menu by Image OCR',
+      'Logout confirmation & pull-to-refresh',
+    ],
+  },
+  {
+    name: 'CampusKart Super Admin',
+    pkg: 'in.campuskart.admin',
+    version: 'v1.3.0',
+    size: 'Android 7–15',
+    audience: 'Headquarters & Platform Admins',
+    href: '/downloads/CampusKart-SuperAdmin.apk',
+    previewRoute: '/super-admin',
+    accent: 'from-slate-800 to-slate-950',
+    btnVariant: 'secondary' as const,
+    icon: ShieldCheck,
+    highlights: [
+      'Dedicated Super Admin authentication screen',
+      'Multi-university & email domain management',
+      'Satellite campus map & building pin verification',
+      'Order monitoring, approvals & pull-to-refresh',
     ],
   },
 ];
@@ -94,24 +112,24 @@ export function DownloadAppsPage() {
         <section className="rounded-3xl bg-gradient-to-br from-slate-900 via-slate-900 to-orange-950 text-white p-6 sm:p-10 shadow-xl border border-slate-800">
           <div className="max-w-2xl space-y-4">
             <div className="inline-flex items-center gap-2 rounded-full bg-white/10 border border-white/15 px-3 py-1 text-xs font-bold text-orange-300">
-              <Smartphone className="h-3.5 w-3.5" /> Official Android Apps · v1.2.0 · Target SDK 35
+              <Smartphone className="h-3.5 w-3.5" /> Official Android Apps · v1.3.0 · Target SDK 35
             </div>
             <h1 className="text-3xl sm:text-4xl font-extrabold tracking-tight leading-tight">
-              Download All Three CampusKart Apps
+              Download All Four CampusKart Apps
             </h1>
             <p className="text-sm text-slate-300 leading-relaxed">
-              Each app has its own unique package ID, launcher icon, and edge-to-edge mobile layout—so you can install Customer, Rider, and Vendor apps side by side on any Android 7.0+ phone.
+              Each app opens directly into its own independent login with a unique package ID, launcher icon, camera/GPS permissions, and pull-to-refresh.
             </p>
             <div className="flex flex-wrap gap-3 text-xs font-semibold text-slate-200 pt-1">
               <span className="inline-flex items-center gap-1.5"><ShieldCheck className="h-4 w-4 text-emerald-400" /> Signed v2 &amp; v3 APK</span>
-              <span className="inline-flex items-center gap-1.5"><Sparkles className="h-4 w-4 text-amber-400" /> Edge-to-Edge Safe Area</span>
-              <span className="inline-flex items-center gap-1.5"><Mail className="h-4 w-4 text-indigo-400" /> Own-Email Vendor Login</span>
+              <span className="inline-flex items-center gap-1.5"><Sparkles className="h-4 w-4 text-amber-400" /> Camera &amp; GPS Ready</span>
+              <span className="inline-flex items-center gap-1.5"><Mail className="h-4 w-4 text-indigo-400" /> Role-Isolated Logins</span>
             </div>
           </div>
         </section>
 
-        {/* Three APK Cards */}
-        <section className="grid md:grid-cols-3 gap-5">
+        {/* Four APK Cards */}
+        <section className="grid sm:grid-cols-2 lg:grid-cols-4 gap-5">
           {APKS.map((app) => {
             const Icon = app.icon;
             return (

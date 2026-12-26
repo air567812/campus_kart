@@ -22,10 +22,12 @@ import { useCampusKart } from '../lib/store';
 import { BrandMark, Button, Card, EmptyState, Modal, StatTile, StatusBadge, ThemeToggle } from '../components/ui';
 import { ContactOtpGate } from '../components/ContactOtpGate';
 import { ComplaintsPanel } from '../components/ComplaintsPanel';
+import { PullToRefresh } from '../components/PullToRefresh';
+import { CampusMap } from '../components/CampusMap';
 import type { DispatchRequest, Order, PayoutRecord, RiderProfile } from '../lib/types';
 
 export function RiderApp() {
-  const { authUser, colleges, activeCollege, selectCollege, refreshCatalog, openAuthModal, toast, refreshMe } = useCampusKart();
+  const { authUser, activeCollege, locations, openAuthModal, toast, refreshMe } = useCampusKart();
   const [tab, setTab] = useState<'jobs' | 'wallet' | 'safety'>('jobs');
   const [rider, setRider] = useState<RiderProfile | null>(null);
   const [requests, setRequests] = useState<DispatchRequest[]>([]);
@@ -33,59 +35,41 @@ export function RiderApp() {
   const [completedOrders, setCompletedOrders] = useState<Order[]>([]);
   const [payouts, setPayouts] = useState<PayoutRecord[]>([]);
   const [loading, setLoading] = useState(false);
-  const [loadError, setLoadError] = useState('');
 
   const [otpInputs, setOtpInputs] = useState<Record<string, string>>({});
   const [payoutAmount, setPayoutAmount] = useState('');
   const [payoutModal, setPayoutModal] = useState(false);
   const [sosNote, setSosNote] = useState('');
   const [sosSending, setSosSending] = useState(false);
+  const [showMap, setShowMap] = useState(false);
+  const [liveGps, setLiveGps] = useState<{ lat: number; lng: number } | null>(null);
+  const lastGpsSentRef = useRef(0);
   const inFlightRef = useRef(false);
-  const activeCollegeIdRef = useRef(activeCollege?.id || '');
-  activeCollegeIdRef.current = activeCollege?.id || '';
 
   const loadDashboard = useCallback(async (opts?: { silent?: boolean }) => {
     if (!authUser || inFlightRef.current) return;
     inFlightRef.current = true;
-    if (!opts?.silent) {
-      setLoading(true);
-      setLoadError('');
-    }
+    if (!opts?.silent) setLoading(true);
     try {
-      const qs = activeCollegeIdRef.current ? `?collegeId=${encodeURIComponent(activeCollegeIdRef.current)}` : '';
       const data = await apiRequest<{
         rider: RiderProfile | null;
         requests: DispatchRequest[];
         activeOrders: Order[];
         completedOrders: Order[];
         payouts: PayoutRecord[];
-      }>(`/api/rider/dashboard${qs}`);
+      }>('/api/rider/dashboard');
       setRider(data.rider);
       setRequests(data.requests || []);
       setActiveOrders(data.activeOrders || []);
       setCompletedOrders(data.completedOrders || []);
       setPayouts(data.payouts || []);
     } catch (err: any) {
-      if (!opts?.silent) {
-        const msg = err?.message || 'Could not refresh rider feed.';
-        setLoadError(msg);
-        toast('Could not refresh rider feed', 'error', msg);
-      }
+      if (!opts?.silent) toast('Could not refresh rider feed', 'error', err?.message);
     } finally {
       inFlightRef.current = false;
       if (!opts?.silent) setLoading(false);
     }
   }, [authUser, toast]);
-
-  const handleRefreshAll = useCallback(async () => {
-    await Promise.all([loadDashboard(), refreshCatalog(activeCollegeIdRef.current || undefined)]);
-  }, [loadDashboard, refreshCatalog]);
-
-  const handleCollegeChange = async (collegeId: string) => {
-    activeCollegeIdRef.current = collegeId;
-    await selectCollege(collegeId);
-    await loadDashboard();
-  };
 
   useEffect(() => {
     loadDashboard();
@@ -95,13 +79,11 @@ export function RiderApp() {
     };
     const t = setInterval(tick, 20_000);
     document.addEventListener('visibilitychange', tick);
-    window.addEventListener('ck:refresh', handleRefreshAll);
     return () => {
       clearInterval(t);
       document.removeEventListener('visibilitychange', tick);
-      window.removeEventListener('ck:refresh', handleRefreshAll);
     };
-  }, [authUser, loadDashboard, handleRefreshAll]);
+  }, [authUser, loadDashboard]);
 
   const toggleAvailability = async (patch: Partial<RiderProfile>) => {
     try {
@@ -198,31 +180,48 @@ export function RiderApp() {
     }
   };
 
+  // Broadcast real live GPS coordinates while rider is online and active
+  useEffect(() => {
+    if (!authUser || !rider?.isOnline || rider?.isPaused || !navigator.geolocation) return;
+    const watchId = navigator.geolocation.watchPosition(
+      (pos) => {
+        const next = { lat: pos.coords.latitude, lng: pos.coords.longitude };
+        setLiveGps(next);
+        const now = Date.now();
+        if (now - lastGpsSentRef.current >= 10_000) {
+          lastGpsSentRef.current = now;
+          apiRequest('/api/rider/location', {
+            method: 'PUT',
+            body: JSON.stringify({
+              lat: next.lat,
+              lng: next.lng,
+              accuracy: pos.coords.accuracy || 0,
+              heading: pos.coords.heading || 0,
+            }),
+          }).catch(() => {});
+        }
+      },
+      () => {},
+      { enableHighAccuracy: true, maximumAge: 5000, timeout: 15000 }
+    );
+    return () => navigator.geolocation.clearWatch(watchId);
+  }, [authUser, rider?.isOnline, rider?.isPaused]);
+
   return (
     <div className="min-h-screen bg-slate-50 dark:bg-slate-950 pb-20">
       <header className="sticky top-0 z-40 border-b border-emerald-200/60 dark:border-emerald-900/50 bg-white/90 dark:bg-slate-950/90 backdrop-blur-md">
-        <div className="max-w-7xl mx-auto px-3 sm:px-6 h-16 flex items-center justify-between gap-2">
-          <div className="flex items-center gap-2.5 min-w-0">
-            <BrandMark size="sm" subtitle="Delivery Partner" />
-            {colleges.length > 0 && (
-              <select
-                aria-label="Select university"
-                value={activeCollege?.id || ''}
-                onChange={(e) => handleCollegeChange(e.target.value)}
-                className="rounded-xl border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-900 px-2.5 py-1.5 text-xs font-bold max-w-[140px] sm:max-w-[200px]"
-              >
-                {colleges.map((c) => (
-                  <option key={c.id} value={c.id}>{c.shortName}</option>
-                ))}
-              </select>
+        <div className="max-w-7xl mx-auto px-4 sm:px-6 h-16 flex items-center justify-between gap-3">
+          <BrandMark size="sm" subtitle="CampusKart Rider" />
+          <div className="flex items-center gap-2">
+            {authUser && rider && (
+              <Button size="sm" variant={showMap ? 'emerald' : 'outline'} onClick={() => setShowMap((v) => !v)}>
+                <MapPin className="h-3.5 w-3.5" /> Map
+              </Button>
             )}
-          </div>
-          <div className="flex items-center gap-1.5 sm:gap-2 shrink-0">
             <ThemeToggle />
             {authUser && (
-              <Button size="sm" variant="outline" onClick={handleRefreshAll} disabled={loading} aria-label="Refresh">
+              <Button size="sm" variant="outline" onClick={() => loadDashboard()} disabled={loading} aria-label="Refresh">
                 <RefreshCw className={`h-3.5 w-3.5 ${loading ? 'animate-spin' : ''}`} />
-                <span className="hidden sm:inline">{loading ? 'Syncing' : 'Refresh'}</span>
               </Button>
             )}
             {!authUser && (
@@ -238,86 +237,16 @@ export function RiderApp() {
         appName="Delivery Partner App"
         role="delivery_partner"
         subtitle="Sign in and verify both your Email ID and Phone Number via OTP to accept deliveries, track earnings, and raise complaints."
-        signedOutFallback={
-          <main className="max-w-7xl mx-auto px-3 sm:px-6 py-8 sm:py-12">
-            <div className="grid lg:grid-cols-12 gap-6 items-stretch">
-              <div className="lg:col-span-7 rounded-3xl bg-gradient-to-br from-emerald-800 via-teal-900 to-slate-950 p-6 sm:p-10 text-white shadow-2xl flex flex-col justify-between gap-6">
-                <div className="flex flex-wrap items-center gap-2">
-                  <span className="inline-flex items-center gap-2 rounded-full bg-white/15 px-3.5 py-1.5 text-xs font-bold">
-                    <Bike className="h-3.5 w-3.5 text-emerald-300" /> Rider Portal · {activeCollege?.name || 'Parul University'}
-                  </span>
-                  <span className="rounded-full bg-emerald-500/30 border border-emerald-300/30 px-3 py-1 text-[11px] font-bold">
-                    100% Delivery Fee Goes to You
-                  </span>
-                </div>
-                <div className="space-y-3 max-w-xl">
-                  <h1 className="text-3xl sm:text-5xl font-extrabold tracking-tight leading-[1.08]">
-                    Deliver between lectures. Keep every rupee of the delivery fee.
-                  </h1>
-                  <p className="text-sm sm:text-base text-emerald-100/90 leading-relaxed">
-                    Go online only when you are free, get zone-matched orders near your hostel or block, verify handovers with 4-digit OTPs, and withdraw verified earnings to UPI.
-                  </p>
-                </div>
-
-                {/* Real distance slab earnings table */}
-                <div className="grid grid-cols-2 sm:grid-cols-4 gap-2.5">
-                  {[
-                    { range: '≤ 150 m', fee: '₹10' },
-                    { range: '151 – 300 m', fee: '₹15' },
-                    { range: '301 – 500 m', fee: '₹20' },
-                    { range: '> 500 m', fee: '₹30' },
-                  ].map((s) => (
-                    <div key={s.range} className="rounded-2xl bg-white/10 border border-white/15 p-3 text-center">
-                      <div className="text-[11px] text-emerald-100/80 font-semibold">{s.range}</div>
-                      <div className="text-xl font-extrabold text-white mt-0.5">{s.fee}</div>
-                      <div className="text-[10px] text-emerald-300 font-semibold">per drop</div>
-                    </div>
-                  ))}
-                </div>
-              </div>
-
-              <Card className="lg:col-span-5 p-6 sm:p-8 flex flex-col justify-between shadow-xl border-slate-200 dark:border-slate-800">
-                <div className="space-y-5">
-                  <div>
-                    <div className="text-xs font-bold uppercase tracking-wider text-emerald-600 dark:text-emerald-400">
-                      Student Delivery Partners
-                    </div>
-                    <h2 className="text-2xl font-extrabold text-slate-900 dark:text-white mt-1">
-                      Sign in as Rider
-                    </h2>
-                    <p className="text-xs sm:text-sm text-slate-500 dark:text-slate-400 mt-1.5">
-                      Pick your campus above, sign in, and go online whenever you have free hours.
-                    </p>
-                  </div>
-
-                  <div className="space-y-3 rounded-2xl bg-slate-50 dark:bg-slate-800/60 border border-slate-200/80 dark:border-slate-700/60 p-4 text-xs text-slate-700 dark:text-slate-200">
-                    <div className="flex items-center gap-2"><CheckCircle2 className="h-4 w-4 text-emerald-500 shrink-0" /> Flexible Start / Pause / Stop duty anytime</div>
-                    <div className="flex items-center gap-2"><CheckCircle2 className="h-4 w-4 text-emerald-500 shrink-0" /> Zone-first smart dispatch (walk, bicycle, EV, bike)</div>
-                    <div className="flex items-center gap-2"><CheckCircle2 className="h-4 w-4 text-emerald-500 shrink-0" /> Safe Pickup &amp; Delivery OTP + masked phone numbers</div>
-                    <div className="flex items-center gap-2"><CheckCircle2 className="h-4 w-4 text-emerald-500 shrink-0" /> Built-in SOS Alert &amp; Complaints help desk</div>
-                  </div>
-
-                  <Button size="lg" variant="emerald" className="w-full" onClick={() => openAuthModal('delivery_partner')}>
-                    <Bike className="h-4 w-4" /> Sign In / Register as Rider
-                  </Button>
-                </div>
-
-                <div className="mt-6 pt-4 border-t border-slate-100 dark:border-slate-800 text-[11px] text-center text-slate-500">
-                  Admin-verified accounts only · Payouts reconciled securely via UPI
-                </div>
-              </Card>
-            </div>
-          </main>
-        }
       >
+      <PullToRefresh onRefresh={() => loadDashboard()} refreshing={loading}>
       <main className="max-w-6xl mx-auto px-4 sm:px-6 pt-6 space-y-6">
-        {loadError && (
-          <div className="rounded-2xl border border-rose-300 dark:border-rose-700 bg-rose-50 dark:bg-rose-950/60 px-4 py-2.5 flex items-center justify-between gap-3 text-xs text-rose-800 dark:text-rose-200">
-            <span>{loadError}</span>
-            <Button size="sm" variant="danger" onClick={handleRefreshAll}>
-              <RefreshCw className="h-3 w-3" /> Retry
-            </Button>
-          </div>
+        {showMap && (
+          <CampusMap
+            locations={locations}
+            riderPin={liveGps ? { ...liveGps, label: 'You (Live GPS)' } : null}
+            mode="rider"
+            height={320}
+          />
         )}
         {!authUser ? (
           <Card className="p-8 sm:p-10 bg-gradient-to-br from-emerald-900 to-teal-950 text-white border-0 overflow-hidden relative">
@@ -640,6 +569,7 @@ export function RiderApp() {
           </>
         )}
       </main>
+      </PullToRefresh>
       </ContactOtpGate>
 
       <Modal open={payoutModal} onClose={() => setPayoutModal(false)} title="Request Partner Payout">
