@@ -530,7 +530,12 @@ async function resolveDeliveryDistance({ collegeId, vendor, deliveryAddress, con
       : null;
 
   const dropPt =
-    dropLoc?.entranceLat != null && dropLoc?.entranceLng != null
+    deliveryAddress?.lat != null &&
+    deliveryAddress?.lng != null &&
+    Number.isFinite(Number(deliveryAddress.lat)) &&
+    Number.isFinite(Number(deliveryAddress.lng))
+      ? { lat: Number(deliveryAddress.lat), lng: Number(deliveryAddress.lng), isLiveGps: true }
+      : dropLoc?.entranceLat != null && dropLoc?.entranceLng != null
       ? { lat: Number(dropLoc.entranceLat), lng: Number(dropLoc.entranceLng) }
       : dropLoc?.lat != null && dropLoc?.lng != null
       ? { lat: Number(dropLoc.lat), lng: Number(dropLoc.lng) }
@@ -545,7 +550,7 @@ async function resolveDeliveryDistance({ collegeId, vendor, deliveryAddress, con
       cacheSet(`roads:${collegeId}`, roads, 60_000);
     }
 
-    // Try Google Maps Routes API if configured
+    // 1. Try Google Maps Routes API if GOOGLE_MAPS_API_KEY is configured
     const gmKey = process.env.GOOGLE_MAPS_API_KEY || '';
     if (gmKey) {
       try {
@@ -561,6 +566,7 @@ async function resolveDeliveryDistance({ collegeId, vendor, deliveryAddress, con
             destination: { location: { latLng: { latitude: dropPt.lat, longitude: dropPt.lng } } },
             travelMode: 'WALK',
           }),
+          signal: AbortSignal.timeout(2500),
         });
         if (rr.ok) {
           const rj = await rr.json();
@@ -574,10 +580,36 @@ async function resolveDeliveryDistance({ collegeId, vendor, deliveryAddress, con
           }
         }
       } catch {
-        // Fallback to campus graph / haversine estimate below
+        // Fallback to free OSRM foot routing / campus graph below
       }
     }
 
+    // 2. Try free keyless OSRM pedestrian routing (2.2s timeout, never blocks checkout!)
+    if (routeSource === 'default_estimate') {
+      try {
+        const osrmUrl = `https://router.project-osrm.org/route/v1/foot/${pickupPt.lng},${pickupPt.lat};${dropPt.lng},${dropPt.lat}?overview=simplified&geometries=geojson`;
+        const oRes = await fetch(osrmUrl, { signal: AbortSignal.timeout(2200) });
+        if (oRes.ok) {
+          const oj = await oRes.json();
+          const routeObj = oj?.routes?.[0];
+          const m = Number(routeObj?.distance);
+          if (Number.isFinite(m) && m > 0) {
+            straightLineMeters = Math.round(haversineMeters(pickupPt.lat, pickupPt.lng, dropPt.lat, dropPt.lng));
+            distanceMeters = Math.round(m);
+            routeSource = 'osrm_foot';
+            isEstimated = false;
+            const coords = routeObj?.geometry?.coordinates;
+            pathCoords = Array.isArray(coords) && coords.length >= 2
+              ? coords.map(([lng, lat]) => ({ lat, lng }))
+              : [pickupPt, dropPt];
+          }
+        }
+      } catch {
+        // Fallback cleanly to campus graph / Haversine walking estimate
+      }
+    }
+
+    // 3. Fallback to Dijkstra campus road graph or Haversine × walking factor
     if (routeSource === 'default_estimate') {
       const route = computeWalkingRoute({
         pickup: pickupPt,
@@ -587,7 +619,7 @@ async function resolveDeliveryDistance({ collegeId, vendor, deliveryAddress, con
       });
       straightLineMeters = route.straightLineMeters;
       distanceMeters = route.walkingMeters || 250;
-      routeSource = route.routeSource;
+      routeSource = dropPt.isLiveGps ? `live_gps_${route.routeSource}` : route.routeSource;
       pathCoords = route.pathCoords;
       isEstimated = route.isEstimated;
     }
@@ -607,6 +639,8 @@ async function resolveDeliveryDistance({ collegeId, vendor, deliveryAddress, con
     straightLineMeters,
     routeSource,
     pathCoords,
+    pickupPt: pickupPt ? { lat: pickupPt.lat, lng: pickupPt.lng } : null,
+    dropPt: dropPt ? { lat: dropPt.lat, lng: dropPt.lng } : null,
     pickupFoodCourt: pickupCode || dropLoc?.nearestFoodCourt || '',
     crossesRoad,
     isEstimated,
@@ -756,6 +790,8 @@ async function buildOrderQuote({ college, profile, vendor, rawItems, couponCode,
     straightLineMeters: distInfo.straightLineMeters,
     routeSource: distInfo.routeSource,
     pathCoords: distInfo.pathCoords,
+    shopLocation: distInfo.pickupPt,
+    customerLocation: distInfo.dropPt,
     distanceEstimated: distInfo.isEstimated,
     pickupFoodCourt: distInfo.pickupFoodCourt,
     crossesRoad: distInfo.crossesRoad,
@@ -770,9 +806,9 @@ async function buildOrderQuote({ college, profile, vendor, rawItems, couponCode,
   };
 }
 
-// Intelligent Zone-First Rider Dispatch Engine
+// Intelligent Nearest-Rider GPS Dispatch Engine (with Zone-First fallback)
 async function runDispatchEngine(order) {
-  const [ridersSnap, existingReqs] = await Promise.all([
+  const [ridersSnap, existingReqs, vendorSnap] = await Promise.all([
     db
       .collection('riders')
       .where('collegeId', '==', order.collegeId)
@@ -784,8 +820,16 @@ async function runDispatchEngine(order) {
       .where('orderId', '==', order.id)
       .where('status', '==', 'pending')
       .get(),
+    order.vendorId ? db.collection('vendors').doc(order.vendorId).get() : Promise.resolve(null),
   ]);
   const alreadyNotified = new Set(existingReqs.docs.map((d) => d.data().riderId));
+  const vendor = vendorSnap?.exists ? vendorSnap.data() : null;
+  const shopLoc =
+    order.shopLocation?.lat != null && order.shopLocation?.lng != null
+      ? { lat: Number(order.shopLocation.lat), lng: Number(order.shopLocation.lng) }
+      : vendor?.lat != null && vendor?.lng != null
+      ? { lat: Number(vendor.lat), lng: Number(vendor.lng) }
+      : null;
 
   const pickupZone = order.vendorZone || 'Zone 1: Central';
   const neighbors = PARUL_ZONE_NEIGHBORS[pickupZone] || [];
@@ -806,66 +850,99 @@ async function runDispatchEngine(order) {
       if (idleMin > Number(r.autoTimeoutMinutes || 180)) continue;
     }
 
+    const rLat = Number(r.liveLocation?.lat);
+    const rLng = Number(r.liveLocation?.lng);
+    const hasRiderGps = Number.isFinite(rLat) && Number.isFinite(rLng) && r.liveLocation?.lat != null;
+    const riderToShopMeters =
+      shopLoc && hasRiderGps
+        ? Math.round(haversineMeters(rLat, rLng, shopLoc.lat, shopLoc.lng))
+        : null;
+
     const riderZone = r.homeZone || r.currentZone || '';
     const sameZone = riderZone && riderZone === pickupZone;
     const neighborIdx = neighbors.indexOf(riderZone);
-    const proximityScore = sameZone
-      ? 60
-      : neighborIdx === 0
-      ? 40
-      : neighborIdx === 1
-      ? 30
-      : neighborIdx >= 2
-      ? 18
-      : 10;
-    const tier = sameZone ? 'home_zone' : neighborIdx >= 0 ? 'neighbour_zone' : 'other_zone';
+    const proximityScore =
+      riderToShopMeters !== null
+        ? Math.max(0, 100 - Math.round(riderToShopMeters / 20))
+        : sameZone
+        ? 60
+        : neighborIdx === 0
+        ? 40
+        : neighborIdx === 1
+        ? 30
+        : neighborIdx >= 2
+        ? 18
+        : 10;
+    const tier =
+      riderToShopMeters !== null
+        ? 'nearest_gps'
+        : sameZone
+        ? 'home_zone'
+        : neighborIdx >= 0
+        ? 'neighbour_zone'
+        : 'other_zone';
     const distanceKm = Math.round(((order.distanceMeters || 250) / 1000) * 100) / 100;
-    const loadScore = (maxCap - active) * 25;
-    const fairnessScore = Math.max(0, 20 - (Number(r.completedDeliveries || 0) % 20));
-    const ratingScore = Number(r.rating || 4.8) * 4;
+    const loadScore = (maxCap - active) * 20;
+    const fairnessScore = Math.max(0, 15 - (Number(r.completedDeliveries || 0) % 15));
+    const ratingScore = Number(r.rating || 4.8) * 3;
     const score = Math.round(proximityScore + loadScore + fairnessScore + ratingScore);
 
-    eligible.push({ rider: r, distanceKm, score, tier, neighborIdx });
+    eligible.push({ rider: r, distanceKm, score, tier, neighborIdx, riderToShopMeters });
   }
 
-  // Sort strictly by zone tier first (home zone → neighbouring zones), then score
+  // Sort strictly by REAL nearest live GPS distance to the shop FIRST, then zone/score fallback
   eligible.sort((a, b) => {
-    const rank = { home_zone: 0, neighbour_zone: 1, other_zone: 2 };
+    const aHasGps = a.riderToShopMeters !== null;
+    const bHasGps = b.riderToShopMeters !== null;
+    if (aHasGps && bHasGps) {
+      if (a.riderToShopMeters !== b.riderToShopMeters) return a.riderToShopMeters - b.riderToShopMeters;
+      return b.score - a.score;
+    }
+    if (aHasGps !== bHasGps) return aHasGps ? -1 : 1;
+    const rank = { nearest_gps: 0, home_zone: 1, neighbour_zone: 2, other_zone: 3 };
     if (rank[a.tier] !== rank[b.tier]) return rank[a.tier] - rank[b.tier];
     if (a.tier === 'neighbour_zone' && a.neighborIdx !== b.neighborIdx) return a.neighborIdx - b.neighborIdx;
     return b.score - a.score;
   });
 
-  const topCandidates = eligible.slice(0, 5);
+  // Notify closest online riders (top 3 nearest by GPS so closest rider gets priority immediately)
+  const topCandidates = eligible.slice(0, 3);
   const expiresAt = new Date(now + 120_000).toISOString();
   const notifiedIds = topCandidates.map((c) => c.rider.id);
 
   if (topCandidates.length > 0) {
     await Promise.all(
-      topCandidates.map(async (c) => {
+      topCandidates.map(async (c, idx) => {
         const reqId = genId('dsp');
         const batchBonus = Number(c.rider.activeOrderCount || 0) > 0 ? 10 : 0;
+        const dropMeters = Number(order.distanceMeters || 250);
         const payload = {
           id: reqId,
           collegeId: order.collegeId,
           orderId: order.id,
           orderNumber: order.orderNumber,
           riderId: c.rider.id,
+          rank: idx + 1,
           vendorId: order.vendorId,
           vendorName: order.vendorName,
           vendorZone: pickupZone,
           pickupFoodCourt: order.pickupFoodCourt || '',
           crossesRoad: Boolean(order.crossesRoad),
           dispatchTier: c.tier,
-          dropSummary: `${order.deliveryAddress?.buildingName || 'Campus'}${order.deliveryAddress?.block ? ', ' + order.deliveryAddress.block : ''}`,
+          riderToShopMeters: c.riderToShopMeters,
+          shopToCustomerMeters: dropMeters,
+          shopLocation: shopLoc,
+          customerLocation: order.customerLocation || (order.deliveryAddress?.lat != null ? { lat: Number(order.deliveryAddress.lat), lng: Number(order.deliveryAddress.lng) } : null),
+          dropSummary: `${order.deliveryAddress?.buildingName || 'Campus'}${order.deliveryAddress?.roomOrDept ? ', ' + order.deliveryAddress.roomOrDept : ''}`,
           estimatedDistanceKm: c.distanceKm,
-          distanceMeters: Number(order.distanceMeters || 250),
+          distanceMeters: dropMeters,
           payoutAmount: Number(order.riderFeeAmount || 15) + batchBonus,
           score: c.score,
           status: 'pending',
           expiresAt,
           createdAt: nowIso(),
         };
+        const toShopText = c.riderToShopMeters !== null ? `Shop ${c.riderToShopMeters}m away · ` : '';
         await Promise.all([
           db.collection('dispatchRequests').doc(reqId).set(payload),
           notifyUser({
@@ -873,8 +950,8 @@ async function runDispatchEngine(order) {
             recipientId: c.rider.id,
             role: 'delivery_partner',
             orderId: order.id,
-            title: `New Delivery · ₹${payload.payoutAmount}${order.crossesRoad ? ' (Road Crossing)' : ''}`,
-            body: `${order.vendorName}${order.pickupFoodCourt ? ` (${order.pickupFoodCourt})` : ''} → ${payload.dropSummary} (${payload.distanceMeters} m)`,
+            title: `Nearest Delivery · Earn ₹${payload.payoutAmount}${order.crossesRoad ? ' (Crossing)' : ''}`,
+            body: `${toShopText}${order.vendorName} → ${payload.dropSummary} (${dropMeters}m drop)`,
             type: 'dispatch',
           }),
         ]);
@@ -888,7 +965,12 @@ async function runDispatchEngine(order) {
   return {
     notifiedCount: notifiedIds.length,
     riderIds: notifiedIds,
-    candidates: topCandidates.map((c) => ({ id: c.rider.id, tier: c.tier, score: c.score })),
+    candidates: topCandidates.map((c) => ({
+      id: c.rider.id,
+      tier: c.tier,
+      riderToShopMeters: c.riderToShopMeters,
+      score: c.score,
+    })),
   };
 }
 
@@ -913,6 +995,41 @@ app.get('/api/platform-config', async (_req, res) => {
   const cfg = await getPlatformConfigCached();
   res.setHeader('Cache-Control', 'public, max-age=15, stale-while-revalidate=45');
   res.json(cfg);
+});
+
+app.get('/api/geocode/reverse', async (req, res) => {
+  const lat = Number(req.query.lat);
+  const lng = Number(req.query.lng);
+  if (!Number.isFinite(lat) || !Number.isFinite(lng) || lat < -90 || lat > 90 || lng < -180 || lng > 180) {
+    return res.status(400).json({ error: 'Valid lat and lng required.' });
+  }
+  const cacheKey = `revgeo:${lat.toFixed(4)},${lng.toFixed(4)}`;
+  const cached = cacheGet(cacheKey);
+  if (cached) return res.json(cached);
+
+  try {
+    const r = await fetch(
+      `https://nominatim.openstreetmap.org/reverse?format=jsonv2&lat=${lat}&lon=${lng}&zoom=18`,
+      {
+        headers: { 'User-Agent': 'CampusKart/1.3 (campus delivery app)' },
+        signal: AbortSignal.timeout(2500),
+      }
+    );
+    if (r.ok) {
+      const j = await r.json();
+      const parts = [
+        j?.address?.amenity || j?.address?.building || j?.name,
+        j?.address?.road || j?.address?.neighbourhood || j?.address?.suburb,
+        j?.address?.village || j?.address?.town || j?.address?.city,
+      ].filter(Boolean);
+      const label = parts.slice(0, 2).join(', ') || (j?.display_name || '').split(',').slice(0, 2).join(',').trim();
+      const out = { ok: true, label: label || 'Live GPS Location', source: 'nominatim' };
+      return res.json(cacheSet(cacheKey, out, 300_000));
+    }
+  } catch {
+    // Graceful offline/timeout fallback
+  }
+  return res.json({ ok: true, label: 'Live GPS Location', source: 'fallback' });
 });
 
 app.get('/api/colleges', async (req, res) => {
@@ -1505,6 +1622,19 @@ app.post('/api/auth/onboard', requireAuth, async (req, res) => {
     return res.json({ profile: req.profile, note: 'Admin role preserved.' });
   }
 
+  // Strict account separation: a Customer account cannot be reused in Rider or Vendor Studio, and vice versa
+  if (req.profile?.role) {
+    const existingGroup = ['student', 'faculty'].includes(req.profile.role) ? 'customer' : req.profile.role;
+    const requestedGroup = ['student', 'faculty'].includes(requestedRole) ? 'customer' : requestedRole;
+    if (existingGroup !== requestedGroup) {
+      return res.status(403).json({
+        error: `This email is already registered as a ${existingGroup.replace('_', ' ')} account. Please use a separate email ID for ${requestedGroup.replace('_', ' ')}.`,
+        code: 'ROLE_MISMATCH',
+        existingRole: req.profile.role,
+      });
+    }
+  }
+
   const cSnap = await db.collection('colleges').doc(collegeId).get();
   if (!cSnap.exists) return res.status(404).json({ error: 'Selected college not found.' });
   const college = cSnap.data();
@@ -1861,6 +1991,14 @@ app.post('/api/orders', requireAuth, requireOtpVerified, async (req, res) => {
         dropPoint: safeStr(deliveryAddress.dropPoint, 100),
         zone: safeStr(deliveryAddress.zone || vendor.zone, 60),
         instructions: safeStr(deliveryAddress.instructions, 200),
+        ...(deliveryAddress.lat != null && deliveryAddress.lng != null && Number.isFinite(Number(deliveryAddress.lat)) && Number.isFinite(Number(deliveryAddress.lng))
+          ? {
+              lat: Number(Number(deliveryAddress.lat).toFixed(6)),
+              lng: Number(Number(deliveryAddress.lng).toFixed(6)),
+              accuracy: safeNum(deliveryAddress.accuracy, 0, 5000, 0),
+              isLiveGps: Boolean(deliveryAddress.isLiveGps),
+            }
+          : {}),
       },
       ...quote,
       paymentMethod,
@@ -2073,6 +2211,12 @@ app.post('/api/orders/:id/cancel', requireAuth, async (req, res) => {
 // ==========================================
 app.post('/api/vendor/register', requireAuth, requireOtpVerified, async (req, res) => {
   await ensureSeeded();
+  if (req.profile?.role && !['vendor', 'super_admin', 'college_admin'].includes(req.profile.role)) {
+    return res.status(403).json({
+      error: `This email is already registered as a ${req.profile.role.replace('_', ' ')} account. Please use a separate email ID for Vendor Studio.`,
+      code: 'ROLE_MISMATCH',
+    });
+  }
   const uid = req.authUser.uid;
   const collegeId = safeStr(req.body.collegeId || req.profile?.collegeId, 64);
   const cSnap = await db.collection('colleges').doc(collegeId).get();
@@ -2107,6 +2251,10 @@ app.post('/api/vendor/register', requireAuth, requireOtpVerified, async (req, re
     beverages: '/images/beverages.jpg',
   };
 
+  const rawLat = Number(req.body.lat);
+  const rawLng = Number(req.body.lng);
+  const hasShopGps = req.body.lat != null && req.body.lng != null && Number.isFinite(rawLat) && Number.isFinite(rawLng) && rawLat >= -90 && rawLat <= 90 && rawLng >= -180 && rawLng <= 180;
+
   const vendorId = genId('v');
   const ts = nowIso();
   const vendor = {
@@ -2121,6 +2269,14 @@ app.post('/api/vendor/register', requireAuth, requireOtpVerified, async (req, re
     zone: safeStr(req.body.zone || cSnap.data().deliveryZones?.[0] || 'Central Campus', 60),
     foodCourt: safeStr(req.body.foodCourt || '', 12).toUpperCase(),
     shopAddress: safeStr(req.body.shopAddress, 200),
+    ...(hasShopGps
+      ? {
+          lat: Math.round(rawLat * 1e6) / 1e6,
+          lng: Math.round(rawLng * 1e6) / 1e6,
+          gpsAccuracy: safeNum(req.body.gpsAccuracy, 0, 5000, 0),
+          gpsUpdatedAt: ts,
+        }
+      : {}),
     operatingHours: safeStr(req.body.operatingHours || '9:00 AM – 10:00 PM', 80),
     isOpen: true,
     isFeatured: false,
@@ -2187,7 +2343,39 @@ app.post('/api/vendor/register', requireAuth, requireOtpVerified, async (req, re
   res.status(201).json({ vendor, message: 'Vendor application submitted for college admin approval.' });
 });
 
+app.put('/api/vendor/location', requireAuth, async (req, res) => {
+  const vendorId = safeStr(req.body.vendorId, 64);
+  const lat = Number(req.body.lat);
+  const lng = Number(req.body.lng);
+  if (!Number.isFinite(lat) || !Number.isFinite(lng) || lat < -90 || lat > 90 || lng < -180 || lng > 180) {
+    return res.status(400).json({ error: 'Valid shop GPS coordinates (lat, lng) required.' });
+  }
+  const vSnap = await db.collection('vendors').doc(vendorId).get();
+  if (!vSnap.exists) return res.status(404).json({ error: 'Shop not found.' });
+  const vendor = vSnap.data();
+  if (vendor.ownerId !== req.authUser.uid && !isCollegeAdminOf(req.profile, vendor.collegeId)) {
+    return res.status(403).json({ error: 'Not authorized to update this shop location.' });
+  }
+  const ts = nowIso();
+  const updates = {
+    lat: Math.round(lat * 1e6) / 1e6,
+    lng: Math.round(lng * 1e6) / 1e6,
+    gpsAccuracy: safeNum(req.body.accuracy, 0, 5000, 0),
+    gpsUpdatedAt: ts,
+    updatedAt: ts,
+  };
+  await vSnap.ref.update(updates);
+  invalidateCatalogCache();
+  res.json({ ok: true, vendor: { ...vendor, ...updates } });
+});
+
 app.get('/api/vendor/dashboard', requireAuth, async (req, res) => {
+  if (req.profile?.role && !['vendor', 'super_admin', 'college_admin'].includes(req.profile.role)) {
+    return res.status(403).json({
+      error: `This email is registered as a ${req.profile.role.replace('_', ' ')} account. Please sign in with a dedicated Vendor email ID.`,
+      code: 'ROLE_MISMATCH',
+    });
+  }
   const uid = req.authUser.uid;
   const requestedVendorId = safeStr(req.query.vendorId, 64);
   const ownedSnap = await db.collection('vendors').where('ownerId', '==', uid).get();
@@ -2785,6 +2973,12 @@ app.post('/api/vendor/orders/:id/action', requireAuth, async (req, res) => {
 // DELIVERY PARTNER (RIDER) & DISPATCH ROUTES
 // ==========================================
 app.get('/api/rider/dashboard', requireAuth, async (req, res) => {
+  if (req.profile?.role && !['delivery_partner', 'super_admin', 'college_admin'].includes(req.profile.role)) {
+    return res.status(403).json({
+      error: `This email is already registered as a ${req.profile.role.replace('_', ' ')} account. Please use a separate email ID for CampusKart Rider.`,
+      code: 'ROLE_MISMATCH',
+    });
+  }
   const uid = req.authUser.uid;
   const [rSnap, dspSnap, ordSnap, paySnap] = await Promise.all([
     db.collection('riders').doc(uid).get(),

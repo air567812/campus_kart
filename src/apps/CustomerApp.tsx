@@ -1028,6 +1028,29 @@ export function CustomerApp() {
                         </div>
                       )}
 
+                      {!isTerminalFail && ord.status !== 'delivered' && ((ord as any).riderLocation?.lat != null || (ord as any).shopLocation?.lat != null) && (
+                        <CampusMap
+                          center={
+                            (ord as any).riderLocation?.lat != null
+                              ? { lat: Number((ord as any).riderLocation.lat), lng: Number((ord as any).riderLocation.lng) }
+                              : (ord as any).shopLocation?.lat != null
+                              ? { lat: Number((ord as any).shopLocation.lat), lng: Number((ord as any).shopLocation.lng) }
+                              : undefined
+                          }
+                          locations={locations}
+                          riderPin={
+                            (ord as any).riderLocation?.lat != null
+                              ? { lat: Number((ord as any).riderLocation.lat), lng: Number((ord as any).riderLocation.lng), label: ord.riderName || 'Rider Live' }
+                              : null
+                          }
+                          routeCoords={Array.isArray((ord as any).pathCoords) ? (ord as any).pathCoords : []}
+                          distanceLabel={(ord as any).distanceMeters ? `${(ord as any).distanceMeters} m` : undefined}
+                          routeSource={(ord as any).routeSource}
+                          mode="customer"
+                          height={220}
+                        />
+                      )}
+
                       <div className="border-t border-slate-100 dark:border-slate-800 pt-3 flex flex-wrap items-center justify-between gap-3 text-xs">
                         <div className="text-slate-600 dark:text-slate-300">
                           {ord.items.map((i) => `${i.qty}× ${i.name}`).join(', ')}
@@ -1351,11 +1374,15 @@ export function CustomerApp() {
               onClick={() => setLocPickerOpen(true)}
               className="w-full flex items-center justify-between rounded-2xl bg-slate-50 dark:bg-slate-800/70 border border-slate-200 dark:border-slate-700 px-3.5 py-2.5 text-xs cursor-pointer"
             >
-              <span className="flex items-center gap-2 font-semibold">
-                <MapPin className="h-4 w-4 text-orange-500" />
-                {selectedAddress ? `${selectedAddress.buildingName} · ${selectedAddress.block} · ${selectedAddress.roomOrDept}` : 'Choose Campus Drop Point'}
+              <span className="flex items-center gap-2 font-semibold min-w-0">
+                <MapPin className={`h-4 w-4 shrink-0 ${selectedAddress?.isLiveGps ? 'text-emerald-600' : 'text-orange-500'}`} />
+                <span className="truncate">
+                  {selectedAddress
+                    ? `${selectedAddress.isLiveGps ? 'Live GPS · ' : ''}${selectedAddress.buildingName}${selectedAddress.roomOrDept ? ' · ' + selectedAddress.roomOrDept : ''}`
+                    : 'Use My Live GPS or Pick Drop Point'}
+                </span>
               </span>
-              <span className="text-orange-600 font-bold">Change</span>
+              <span className="text-orange-600 font-bold shrink-0 ml-2">{selectedAddress?.isLiveGps ? 'Update GPS' : 'Use GPS'}</span>
             </button>
 
             <div className="flex gap-2">
@@ -1406,7 +1433,10 @@ export function CustomerApp() {
               <div className="flex justify-between text-emerald-600 dark:text-emerald-400"><span>Discount {quote?.couponCode ? `(${quote.couponCode})` : ''}</span><span className="font-semibold">-{formatINR(quote?.discountAmount ?? 0)}</span></div>
               <div className="flex justify-between items-center gap-2">
                 <span className="flex flex-wrap items-center gap-1.5">
-                  <span>Delivery Fee{quote?.distanceMeters ? ` (${quote.distanceMeters}m${quote.distanceEstimated ? ' est.' : ''})` : ''}</span>
+                  <span>
+                    Delivery Fee{quote?.distanceMeters ? ` (${quote.distanceMeters}m${quote.distanceEstimated ? ' est.' : ''})` : ''}
+                    {quote?.riderFeeAmount != null && ` · Rider cut ${formatINR(quote.riderFeeAmount)}`}
+                  </span>
                   {quote?.pickupFoodCourt && <span className="rounded bg-slate-200 dark:bg-slate-700 px-1.5 py-0.5 text-[10px] font-bold">{quote.pickupFoodCourt}</span>}
                   {quote?.crossesRoad && <span className="rounded bg-amber-200 dark:bg-amber-900/60 text-amber-900 dark:text-amber-200 px-1.5 py-0.5 text-[10px] font-bold">Road Crossing</span>}
                 </span>

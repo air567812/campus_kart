@@ -27,7 +27,8 @@ import { CampusMap } from '../components/CampusMap';
 import type { DispatchRequest, Order, PayoutRecord, RiderProfile } from '../lib/types';
 
 export function RiderApp() {
-  const { authUser, activeCollege, locations, openAuthModal, toast, refreshMe } = useCampusKart();
+  const { authUser, profile, activeCollege, locations, openAuthModal, handleSignOut, toast, refreshMe } = useCampusKart();
+  const isWrongRole = Boolean(authUser && profile?.role && !['delivery_partner', 'super_admin', 'college_admin'].includes(profile.role));
   const [tab, setTab] = useState<'jobs' | 'wallet' | 'safety'>('jobs');
   const [rider, setRider] = useState<RiderProfile | null>(null);
   const [requests, setRequests] = useState<DispatchRequest[]>([]);
@@ -47,7 +48,7 @@ export function RiderApp() {
   const inFlightRef = useRef(false);
 
   const loadDashboard = useCallback(async (opts?: { silent?: boolean }) => {
-    if (!authUser || inFlightRef.current) return;
+    if (!authUser || isWrongRole || inFlightRef.current) return;
     inFlightRef.current = true;
     if (!opts?.silent) setLoading(true);
     try {
@@ -69,11 +70,11 @@ export function RiderApp() {
       inFlightRef.current = false;
       if (!opts?.silent) setLoading(false);
     }
-  }, [authUser, toast]);
+  }, [authUser, isWrongRole, toast]);
 
   useEffect(() => {
     loadDashboard();
-    if (!authUser) return;
+    if (!authUser || isWrongRole) return;
     const tick = () => {
       if (!document.hidden) loadDashboard({ silent: true });
     };
@@ -83,7 +84,7 @@ export function RiderApp() {
       clearInterval(t);
       document.removeEventListener('visibilitychange', tick);
     };
-  }, [authUser, loadDashboard]);
+  }, [authUser, isWrongRole, loadDashboard]);
 
   const toggleAvailability = async (patch: Partial<RiderProfile>) => {
     try {
@@ -92,11 +93,26 @@ export function RiderApp() {
         body: JSON.stringify(patch),
       });
       setRider(res.rider);
+      if (res.rider.isOnline && !res.rider.isPaused && navigator.geolocation) {
+        navigator.geolocation.getCurrentPosition(
+          (pos) => {
+            const next = { lat: pos.coords.latitude, lng: pos.coords.longitude };
+            setLiveGps(next);
+            lastGpsSentRef.current = Date.now();
+            apiRequest('/api/rider/location', {
+              method: 'PUT',
+              body: JSON.stringify({ lat: next.lat, lng: next.lng, accuracy: pos.coords.accuracy || 0 }),
+            }).catch(() => {});
+          },
+          () => {},
+          { enableHighAccuracy: true, timeout: 10_000 }
+        );
+      }
       toast(
         res.rider.isOnline
           ? res.rider.isPaused
             ? 'Duty paused — no new offers'
-            : 'You are ONLINE for campus deliveries!'
+            : 'You are ONLINE — live GPS active!'
           : 'You are now Offline',
         res.rider.isOnline && !res.rider.isPaused ? 'success' : 'info'
       );
@@ -263,6 +279,13 @@ export function RiderApp() {
               </Button>
             </div>
           </Card>
+        ) : isWrongRole ? (
+          <EmptyState
+            icon={<Bike className="h-7 w-7 text-rose-500" />}
+            title="Separate Rider Email Required"
+            desc={`This email (${authUser.email}) is already registered as a ${profile?.role?.replace('_', ' ')} account. Customer/Vendor IDs cannot be used in CampusKart Rider.`}
+            action={<Button variant="danger" onClick={handleSignOut}>Sign Out &amp; Use Rider Email</Button>}
+          />
         ) : !rider ? (
           <EmptyState
             icon={<Bike className="h-7 w-7 text-emerald-500" />}
@@ -380,27 +403,56 @@ export function RiderApp() {
                   {requests.length === 0 ? (
                     <EmptyState icon={<Clock className="h-6 w-6" />} title="No pending requests" desc={rider.isOnline ? 'Nearby orders accepted by vendors appear here automatically.' : 'Go online to start receiving smart-dispatched campus orders.'} />
                   ) : (
-                    requests.map((req) => (
+                    requests.map((req: any) => {
+                      const navUrl =
+                        req.shopLocation?.lat != null && req.shopLocation?.lng != null
+                          ? `https://www.google.com/maps/dir/?api=1&destination=${req.shopLocation.lat},${req.shopLocation.lng}&travelmode=walking`
+                          : '';
+                      return (
                       <Card key={req.id} className="p-4 border-l-4 border-l-emerald-500 space-y-3">
-                        <div className="flex items-start justify-between">
-                          <div>
-                            <div className="font-mono text-xs font-bold text-slate-500">{req.orderNumber}</div>
-                            <div className="text-base font-extrabold text-slate-900 dark:text-white">{req.vendorName}</div>
-                            <div className="text-xs text-slate-500 flex items-center gap-1 mt-0.5">
-                              <MapPin className="h-3.5 w-3.5 text-emerald-500" /> {req.vendorZone} → {req.dropSummary}
+                        <div className="flex items-start justify-between gap-2">
+                          <div className="min-w-0">
+                            <div className="flex items-center gap-1.5 flex-wrap">
+                              <span className="font-mono text-xs font-bold text-slate-500">{req.orderNumber}</span>
+                              {req.dispatchTier === 'nearest_gps' && (
+                                <span className="rounded-full bg-emerald-100 dark:bg-emerald-900/50 text-emerald-700 dark:text-emerald-300 px-2 py-0.5 text-[10px] font-bold">
+                                  Nearest Rider
+                                </span>
+                              )}
+                            </div>
+                            <div className="text-base font-extrabold text-slate-900 dark:text-white truncate">{req.vendorName}</div>
+                            <div className="text-xs text-slate-500 flex flex-wrap items-center gap-1.5 mt-0.5">
+                              <MapPin className="h-3.5 w-3.5 text-emerald-500 shrink-0" />
+                              {req.riderToShopMeters != null && (
+                                <span className="font-semibold text-emerald-700 dark:text-emerald-400">
+                                  Shop {req.riderToShopMeters}m away ·
+                                </span>
+                              )}
+                              <span>Drop {req.shopToCustomerMeters ?? req.distanceMeters}m → {req.dropSummary}</span>
                             </div>
                           </div>
-                          <div className="text-right">
+                          <div className="text-right shrink-0">
                             <div className="text-xl font-extrabold text-emerald-600">{formatINR(req.payoutAmount)}</div>
-                            <div className="text-[10px] font-semibold text-slate-400">{req.estimatedDistanceKm} km · Score {req.score}</div>
+                            <div className="text-[10px] font-semibold text-slate-400">100% rider cut</div>
                           </div>
                         </div>
-                        <div className="grid grid-cols-2 gap-2">
+                        <div className={`grid ${navUrl ? 'grid-cols-3' : 'grid-cols-2'} gap-2`}>
                           <Button size="sm" variant="outline" onClick={() => handleDispatch(req.id, 'reject')}>Decline</Button>
-                          <Button size="sm" variant="emerald" onClick={() => handleDispatch(req.id, 'accept')}>Accept Delivery</Button>
+                          {navUrl && (
+                            <a
+                              href={navUrl}
+                              target="_blank"
+                              rel="noreferrer"
+                              className="inline-flex items-center justify-center gap-1 rounded-xl border border-emerald-200 dark:border-emerald-800 bg-emerald-50 dark:bg-emerald-950/40 text-emerald-700 dark:text-emerald-300 text-xs font-semibold px-3 py-1.5"
+                            >
+                              <Navigation className="h-3.5 w-3.5" /> Shop
+                            </a>
+                          )}
+                          <Button size="sm" variant="emerald" onClick={() => handleDispatch(req.id, 'accept')}>Accept</Button>
                         </div>
                       </Card>
-                    ))
+                      );
+                    })
                   )}
                 </div>
 
@@ -425,6 +477,22 @@ export function RiderApp() {
                               <div className="text-xs text-slate-500">
                                 {ord.deliveryAddress?.block} · {ord.deliveryAddress?.roomOrDept} · Customer: {ord.customerName} ({ord.customerPhoneMasked})
                               </div>
+                              {(() => {
+                                const shopPt = (ord as any).shopLocation;
+                                const dropPt = (ord.deliveryAddress as any)?.lat != null ? ord.deliveryAddress : (ord as any).customerLocation;
+                                const target = needsPickup ? shopPt : dropPt;
+                                if (!target || target.lat == null || target.lng == null) return null;
+                                return (
+                                  <a
+                                    href={`https://www.google.com/maps/dir/?api=1&destination=${target.lat},${target.lng}&travelmode=walking`}
+                                    target="_blank"
+                                    rel="noreferrer"
+                                    className="mt-1.5 inline-flex items-center gap-1 rounded-lg bg-emerald-50 dark:bg-emerald-950/40 border border-emerald-200 dark:border-emerald-800 px-2 py-1 text-[11px] font-bold text-emerald-700 dark:text-emerald-300"
+                                  >
+                                    <Navigation className="h-3 w-3" /> Navigate to {needsPickup ? 'Shop' : 'Customer Live GPS'}
+                                  </a>
+                                );
+                              })()}
                             </div>
                             <div className="text-sm font-extrabold text-emerald-600">{formatINR(ord.riderFeeAmount)}</div>
                           </div>

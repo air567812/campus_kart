@@ -131,7 +131,7 @@ export interface OrderMoneySplit {
 export interface DeliveryAddress {
   id: string;
   label: string;
-  locationType: 'hostel' | 'academic_building' | 'pickup_point' | 'admission_cell' | 'hospital' | 'admin_block';
+  locationType: 'hostel' | 'academic_building' | 'pickup_point' | 'admission_cell' | 'hospital' | 'admin_block' | 'live_gps';
   buildingName: string;
   block?: string;
   roomOrDept?: string;
@@ -139,6 +139,11 @@ export interface DeliveryAddress {
   dropPoint?: string;
   zone: string;
   instructions?: string;
+  lat?: number;
+  lng?: number;
+  accuracy?: number;
+  capturedAt?: string;
+  isLiveGps?: boolean;
 }
 
 export interface UserProfile {

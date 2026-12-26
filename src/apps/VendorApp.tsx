@@ -17,6 +17,7 @@ import {
   Building2,
   Camera,
   AlertTriangle,
+  MapPin,
 } from 'lucide-react';
 import { BarChart, Bar, XAxis, YAxis, Tooltip, ResponsiveContainer } from 'recharts';
 import { apiRequest } from '../lib/api';
@@ -29,7 +30,7 @@ import { PullToRefresh } from '../components/PullToRefresh';
 import type { Order, PayoutRecord, Product, Vendor } from '../lib/types';
 
 export function VendorApp() {
-  const { authUser, colleges, activeCollege, openAuthModal, handleSignOut, toast, refreshCatalog } = useCampusKart();
+  const { authUser, profile, colleges, activeCollege, openAuthModal, handleSignOut, toast, refreshCatalog } = useCampusKart();
   const [tab, setTab] = useState<'orders' | 'menu' | 'analytics'>('orders');
   const [vendors, setVendors] = useState<Vendor[]>([]);
   const [selectedVendorId, setSelectedVendorId] = useState<string>('');
@@ -487,6 +488,13 @@ export function VendorApp() {
               </div>
             </div>
           </Card>
+        ) : authUser && profile?.role && !['vendor', 'super_admin', 'college_admin'].includes(profile.role) ? (
+          <EmptyState
+            icon={<Store className="h-7 w-7 text-rose-500" />}
+            title="Separate Vendor Email Required"
+            desc={`This email (${authUser.email}) is already registered as a ${profile.role.replace('_', ' ')} account. Customer/Rider IDs cannot be used in Vendor Studio.`}
+            action={<Button variant="danger" onClick={handleSignOut}>Sign Out &amp; Use Vendor Email</Button>}
+          />
         ) : !vendor ? (
           <Card className="p-5 sm:p-6 max-w-2xl mx-auto space-y-4">
             <div>
@@ -543,9 +551,55 @@ export function VendorApp() {
                   <span className="text-xs opacity-85">{vendor.category} · {vendor.zone}</span>
                 </div>
                 <h1 className="text-xl sm:text-2xl font-extrabold mt-1 truncate">{vendor.name}</h1>
-                <div className="text-[11px] sm:text-xs opacity-85 mt-0.5">{vendor.shopAddress} · {vendor.operatingHours} · Commission {vendor.commissionRatePct}%</div>
+                <div className="text-[11px] sm:text-xs opacity-85 mt-0.5 flex flex-wrap items-center gap-2">
+                  <span>{vendor.shopAddress} · {vendor.operatingHours} · Commission {vendor.commissionRatePct}%</span>
+                  {vendor.lat != null && vendor.lng != null ? (
+                    <span className="rounded-full bg-emerald-500/25 border border-emerald-300/40 px-2 py-0.5 text-[10px] font-bold">
+                      GPS Set ✓
+                    </span>
+                  ) : (
+                    <span className="rounded-full bg-amber-500/30 border border-amber-300/40 px-2 py-0.5 text-[10px] font-bold">
+                      Set Shop GPS for Nearest Rider
+                    </span>
+                  )}
+                </div>
               </div>
               <div className="flex flex-wrap items-center gap-2">
+                <Button
+                  size="sm"
+                  variant={vendor.lat != null ? 'outline' : 'emerald'}
+                  className={vendor.lat != null ? '!bg-white/10 !border-white/30 !text-white hover:!bg-white/20' : ''}
+                  onClick={() => {
+                    if (!navigator.geolocation) {
+                      toast('GPS unavailable on this device', 'error');
+                      return;
+                    }
+                    navigator.geolocation.getCurrentPosition(
+                      async (pos) => {
+                        try {
+                          const res = await apiRequest<{ vendor: Vendor }>('/api/vendor/location', {
+                            method: 'PUT',
+                            body: JSON.stringify({
+                              vendorId: vendor.id,
+                              lat: pos.coords.latitude,
+                              lng: pos.coords.longitude,
+                              accuracy: pos.coords.accuracy || 0,
+                            }),
+                          });
+                          setVendor(res.vendor);
+                          toast('Shop live GPS saved!', 'success', 'Nearest online riders will now be matched automatically.');
+                          await refreshCatalog(vendor.collegeId);
+                        } catch (err: any) {
+                          toast('Could not save shop GPS', 'error', err?.message);
+                        }
+                      },
+                      (err) => toast('Allow location permission to set shop GPS', 'error', err?.message),
+                      { enableHighAccuracy: true, timeout: 12_000 }
+                    );
+                  }}
+                >
+                  <MapPin className="h-4 w-4" /> {vendor.lat != null ? 'Update Shop GPS' : 'Capture Shop GPS'}
+                </Button>
                 <Button size="sm" variant={vendor.isOpen ? 'secondary' : 'danger'} onClick={handleToggleOpen}>
                   <Power className="h-4 w-4" /> {vendor.isOpen ? 'Store Open' : 'Store Closed'}
                 </Button>

@@ -1,5 +1,5 @@
 import React, { useState } from 'react';
-import { MapPin, Building2, Home, Plus, Check, Trash2 } from 'lucide-react';
+import { MapPin, Building2, Home, Plus, Check, Trash2, Crosshair, Loader2 } from 'lucide-react';
 import { Modal, Button } from './ui';
 import { useCampusKart } from '../lib/store';
 import { apiRequest } from '../lib/api';
@@ -16,6 +16,8 @@ export function CampusLocationPicker({ open, onClose }: { open: boolean; onClose
   const [label, setLabel] = useState('Hostel Room');
   const [instructions, setInstructions] = useState('');
   const [saving, setSaving] = useState(false);
+  const [gpsLoading, setGpsLoading] = useState(false);
+  const [gpsNote, setGpsNote] = useState('');
 
   // Delivery points = hostels, academic buildings, admission cell (exclude food courts, gates, and messes M1/M2)
   const deliveryLocations = locations.filter(
@@ -27,6 +29,66 @@ export function CampusLocationPicker({ open, onClose }: { open: boolean; onClose
     return l.type === 'hostel';
   });
   const chosenLoc = filtered.find((l) => l.id === locId) || filtered[0] || deliveryLocations[0] || locations[0];
+
+  const handleUseLiveGps = () => {
+    if (!navigator.geolocation) {
+      toast('GPS unavailable on this device', 'error', 'Enable location permission or pick a hostel below.');
+      return;
+    }
+    setGpsLoading(true);
+    navigator.geolocation.getCurrentPosition(
+      async (pos) => {
+        const lat = Number(pos.coords.latitude.toFixed(6));
+        const lng = Number(pos.coords.longitude.toFixed(6));
+        const accuracy = Math.round(pos.coords.accuracy || 0);
+        let areaLabel = `${activeCollege?.shortName || 'Campus'} Live Location`;
+        try {
+          const res = await fetch(`/api/geocode/reverse?lat=${lat}&lng=${lng}`);
+          if (res.ok) {
+            const j = await res.json();
+            if (j?.label) areaLabel = j.label;
+          }
+        } catch {
+          // keep clean default label
+        }
+        const addr: DeliveryAddress = {
+          id: `gps-${Date.now()}`,
+          label: 'Live GPS',
+          locationType: 'live_gps',
+          buildingName: gpsNote.trim() || areaLabel,
+          block: roomOrDept.trim() || block.trim() || '',
+          roomOrDept: roomOrDept.trim() || 'Exact GPS Spot',
+          floor: floor.trim() || '',
+          dropPoint: 'Customer live GPS pin',
+          zone: activeCollege?.deliveryZones?.[0] || 'Central Campus',
+          instructions: instructions.trim() || gpsNote.trim(),
+          lat,
+          lng,
+          accuracy,
+          capturedAt: new Date().toISOString(),
+          isLiveGps: true,
+        };
+        setSelectedAddress(addr);
+        if (authUser && profile) {
+          try {
+            const next = [addr, ...(profile.savedAddresses || []).filter((a) => !a.isLiveGps)].slice(0, 6);
+            await apiRequest('/api/me/addresses', { method: 'PUT', body: JSON.stringify({ savedAddresses: next }) });
+            await refreshMe();
+          } catch {
+            // keep active live GPS in session
+          }
+        }
+        setGpsLoading(false);
+        toast('Live GPS location captured!', 'success', accuracy ? `Accuracy ±${accuracy} m · Delivery fee uses real shop distance.` : 'Delivery fee uses real shop distance.');
+        onClose();
+      },
+      (err) => {
+        setGpsLoading(false);
+        toast('Could not get your GPS location', 'error', err?.message || 'Allow location permission in your phone settings.');
+      },
+      { enableHighAccuracy: true, timeout: 12_000, maximumAge: 5_000 }
+    );
+  };
 
   const handleDeleteAddress = async (addr: DeliveryAddress) => {
     if (!window.confirm(`Delete saved location "${addr.label} · ${addr.buildingName}"?`)) return;
@@ -77,10 +139,30 @@ export function CampusLocationPicker({ open, onClose }: { open: boolean; onClose
     <Modal
       open={open}
       onClose={onClose}
-      title="Select Campus Delivery Point"
-      subtitle={`${activeCollege?.name || 'Campus'} — Hostels, academic blocks & admission cell`}
+      title="Your Delivery Location"
+      subtitle={`Use your live GPS directly — no latitude or longitude typing needed`}
     >
       <div className="space-y-4">
+        {/* Direct Live GPS Card */}
+        <div className="rounded-2xl border border-emerald-200 dark:border-emerald-800 bg-emerald-50/70 dark:bg-emerald-950/30 p-4 space-y-2.5">
+          <div className="text-xs font-extrabold text-emerald-900 dark:text-emerald-200 flex items-center gap-1.5">
+            <Crosshair className="h-4 w-4 text-emerald-600" /> Use My Current Live GPS Location
+          </div>
+          <p className="text-[11px] text-emerald-800/80 dark:text-emerald-300/80">
+            Directly shares your exact phone location with the nearest rider and calculates the exact delivery distance &amp; rider cut from the shop.
+          </p>
+          <input
+            value={gpsNote}
+            onChange={(e) => setGpsNote(e.target.value)}
+            placeholder="Optional landmark / room # (e.g. Tagore B, Room 204)"
+            className="w-full rounded-xl border border-emerald-200 dark:border-emerald-800 bg-white dark:bg-slate-900 px-3 py-2 text-xs outline-none focus:border-emerald-500"
+          />
+          <Button variant="emerald" size="md" className="w-full" onClick={handleUseLiveGps} disabled={gpsLoading}>
+            {gpsLoading ? <Loader2 className="h-4 w-4 animate-spin" /> : <Crosshair className="h-4 w-4" />}
+            {gpsLoading ? 'Detecting your GPS...' : 'Use My Live GPS Now'}
+          </Button>
+        </div>
+
         {profile?.savedAddresses && profile.savedAddresses.length > 0 && (
           <div>
             <div className="text-xs font-bold text-slate-500 uppercase tracking-wider mb-2">Saved Locations</div>

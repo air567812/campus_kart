@@ -209,10 +209,9 @@ export function LandingHub() {
                     className="w-full"
                     onClick={async () => {
                       await selectCollege(c.id);
-                      navigate(role === 'delivery_partner' ? '/rider' : role === 'vendor' ? '/vendor' : '/app');
                     }}
                   >
-                    <Building2 className="h-3.5 w-3.5" /> Enter {c.shortName}
+                    <Building2 className="h-3.5 w-3.5" /> {selected ? `${c.shortName} Selected` : `Select ${c.shortName}`}
                   </Button>
                 </Card>
               );
