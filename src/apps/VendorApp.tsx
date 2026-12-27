@@ -46,6 +46,7 @@ export function VendorApp() {
   const [completeProfileOpen, setCompleteProfileOpen] = useState(false);
   const [complianceDraft, setComplianceDraft] = useState({ upiHandle: '', fssaiOrLicenseRef: '' });
   const [savingCompliance, setSavingCompliance] = useState(false);
+  const [togglingOpen, setTogglingOpen] = useState(false);
 
   // Add Shop modal & registration form
   const [addShopOpen, setAddShopOpen] = useState(false);
@@ -253,7 +254,8 @@ export function VendorApp() {
   };
 
   const handleToggleOpen = async () => {
-    if (!vendor) return;
+    if (!vendor || togglingOpen) return;
+    setTogglingOpen(true);
     try {
       const res = await apiRequest<{ vendor: Vendor }>('/api/vendor/store', {
         method: 'PUT',
@@ -264,6 +266,8 @@ export function VendorApp() {
       await refreshCatalog(vendor.collegeId);
     } catch (err: any) {
       toast('Could not toggle store', 'error', err?.message);
+    } finally {
+      setTogglingOpen(false);
     }
   };
 
@@ -600,8 +604,8 @@ export function VendorApp() {
                 >
                   <MapPin className="h-4 w-4" /> {vendor.lat != null ? 'Update Shop GPS' : 'Capture Shop GPS'}
                 </Button>
-                <Button size="sm" variant={vendor.isOpen ? 'secondary' : 'danger'} onClick={handleToggleOpen}>
-                  <Power className="h-4 w-4" /> {vendor.isOpen ? 'Store Open' : 'Store Closed'}
+                <Button size="sm" variant={vendor.isOpen ? 'secondary' : 'danger'} onClick={handleToggleOpen} disabled={togglingOpen}>
+                  <Power className="h-4 w-4" /> {togglingOpen ? 'Updating...' : vendor.isOpen ? 'Store Open' : 'Store Closed'}
                 </Button>
                 <Button size="sm" variant="secondary" onClick={() => setProdModal(true)}>
                   <Plus className="h-4 w-4" /> Add Product

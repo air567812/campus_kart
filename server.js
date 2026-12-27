@@ -69,6 +69,7 @@ if (!getApps().length) {
 
 const adminAuth = getAuth();
 const db = getFirestore(DATABASE_ID);
+db.settings({ ignoreUndefinedProperties: true });
 
 const app = express();
 const PORT = Number(process.env.PORT || 8080);
@@ -1859,9 +1860,14 @@ app.put('/api/me/wishlist', requireAuth, async (req, res) => {
 // ==========================================
 app.post('/api/orders/quote', requireAuth, async (req, res) => {
   try {
-    const collegeId = req.profile?.collegeId || safeStr(req.body.collegeId, 64);
+    if (!req.profile) {
+      return res.status(400).json({ error: 'Please complete your campus profile first to compute delivery quotes.' });
+    }
+    const collegeId = isSuperAdmin(req.profile) && req.body.collegeId
+      ? safeStr(req.body.collegeId, 64)
+      : req.profile.collegeId;
     if (!assertTenant(req.profile, collegeId)) {
-      return res.status(403).json({ error: 'Cross-college access denied.', code: 'TENANT_VIOLATION' });
+      return res.status(403).json({ error: 'Switch back to your registered college to order from campus vendors.', code: 'TENANT_VIOLATION' });
     }
     const vendorId = safeStr(req.body.vendorId, 64);
     const [cSnap, vSnap] = await Promise.all([
@@ -1871,7 +1877,7 @@ app.post('/api/orders/quote', requireAuth, async (req, res) => {
     if (!cSnap.exists) return res.status(404).json({ error: 'College not found.' });
     if (!vSnap.exists) return res.status(404).json({ error: 'Vendor not found.' });
     if (vSnap.data().collegeId !== collegeId) {
-      return res.status(403).json({ error: 'Vendor does not belong to your college.', code: 'TENANT_VIOLATION' });
+      return res.status(403).json({ error: 'This shop belongs to a different university. Switch back to your registered college.', code: 'TENANT_VIOLATION' });
     }
     const quote = await buildOrderQuote({
       college: cSnap.data(),
@@ -2530,10 +2536,10 @@ app.put('/api/vendor/store', requireAuth, async (req, res) => {
   const upiOk = UPI_REGEX.test(nextUpi);
   const fssaiOk = FSSAI_REGEX.test(String(nextFssai).replace(/\s+/g, ''));
   const updates = {
-    isOpen: safeBool(req.body.isOpen, vendor.isOpen),
-    operatingHours: safeStr(req.body.operatingHours ?? vendor.operatingHours, 80),
-    avgPrepTimeMins: safeNum(req.body.avgPrepTimeMins ?? vendor.avgPrepTimeMins, 3, 90, 15),
-    isPureVeg: typeof req.body.isPureVeg === 'boolean' ? req.body.isPureVeg : vendor.isPureVeg,
+    isOpen: safeBool(req.body.isOpen, Boolean(vendor.isOpen)),
+    operatingHours: safeStr(req.body.operatingHours ?? vendor.operatingHours ?? '8:00 AM – 10:00 PM', 80),
+    avgPrepTimeMins: safeNum(req.body.avgPrepTimeMins ?? vendor.avgPrepTimeMins ?? 15, 3, 90, 15),
+    isPureVeg: typeof req.body.isPureVeg === 'boolean' ? req.body.isPureVeg : Boolean(vendor.isPureVeg),
     upiHandlePresent: upiOk,
     fssaiValid: fssaiOk,
     profileComplete: upiOk && fssaiOk,
