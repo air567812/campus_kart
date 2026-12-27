@@ -436,7 +436,7 @@ export function AdminPortal({ portalMode = 'college_admin' }: { portalMode?: 'su
                           {(c.adminEmails && c.adminEmails.length ? c.adminEmails : ['arykothari@gmail.com']).map((em) => (
                             <span key={em} className="inline-flex items-center gap-1 rounded-full bg-emerald-500/12 text-emerald-700 dark:text-emerald-300 px-2 py-0.5 text-[10px] font-semibold">
                               {em}
-                              {data.scope === 'super_admin' && em !== 'arykothari@gmail.com' && (
+                              {data.scope === 'super_admin' && !['arykothari@gmail.com', 'rehanjamj@gmail.com', 'rohitharsh4266@gmail.com', 'rayyans9109@gmail.com'].includes(em.toLowerCase()) && (
                                 <button
                                   type="button"
                                   onClick={() => handleAssignAdminEmail(c.id, em, 'remove')}

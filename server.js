@@ -46,6 +46,19 @@ const firebaseConfig = JSON.parse(fs.readFileSync(configPath, 'utf8'));
 const DATABASE_ID = firebaseConfig.firestoreDatabaseId || 'campuskart-db';
 const PROJECT_ID = firebaseConfig.projectId;
 const SUPER_ADMIN_EMAIL = (process.env.SUPER_ADMIN_EMAIL || 'arykothari@gmail.com').toLowerCase();
+const EXTRA_SUPER_ADMIN_EMAILS = [
+  'rehanjamj@gmail.com',
+  'rohitharsh4266@gmail.com',
+  'rayyans9109@gmail.com',
+];
+const ENV_SUPER_ADMIN_EMAILS = (process.env.SUPER_ADMIN_EMAILS || '')
+  .split(',')
+  .map((e) => e.trim().toLowerCase())
+  .filter(Boolean);
+const SUPER_ADMIN_EMAILS = [...new Set([SUPER_ADMIN_EMAIL, ...EXTRA_SUPER_ADMIN_EMAILS, ...ENV_SUPER_ADMIN_EMAILS])];
+function isConfiguredSuperAdminEmail(email) {
+  return Boolean(email && SUPER_ADMIN_EMAILS.includes(String(email).toLowerCase()));
+}
 
 if (!getApps().length) {
   initializeApp({
@@ -302,8 +315,9 @@ async function ensureSeeded() {
     let fixCount = 0;
     for (const d of cols.docs) {
       const list = Array.isArray(d.data().adminEmails) ? d.data().adminEmails : [];
-      if (!list.includes(SUPER_ADMIN_EMAIL)) {
-        fixBatch.update(d.ref, { adminEmails: [...list, SUPER_ADMIN_EMAIL], updatedAt: nowIso() });
+      const merged = [...new Set([...list.map((e) => String(e).toLowerCase()), ...SUPER_ADMIN_EMAILS])];
+      if (merged.length !== list.length || merged.some((e, i) => e !== list[i])) {
+        fixBatch.update(d.ref, { adminEmails: merged, updatedAt: nowIso() });
         fixCount += 1;
       }
     }
@@ -414,7 +428,7 @@ async function requireAuth(req, res, next) {
     const emailLower = (decoded.email || '').toLowerCase();
 
     // Bootstrap designated Super Admin account safely (also grants full College Admin access across every college)
-    if (emailLower && decoded.email_verified === true && emailLower === SUPER_ADMIN_EMAIL && (!profile || profile.role !== 'super_admin')) {
+    if (emailLower && decoded.email_verified === true && isConfiguredSuperAdminEmail(emailLower) && (!profile || profile.role !== 'super_admin')) {
       profile = {
         uid: decoded.uid,
         email: emailLower,
@@ -3671,6 +3685,7 @@ app.post('/api/admin/colleges', requireAuth, async (req, res) => {
       .split(',')
       .map((s) => s.trim())
       .filter(Boolean),
+    adminEmails: [...SUPER_ADMIN_EMAILS],
     createdAt: ts,
     updatedAt: ts,
   };
@@ -3741,7 +3756,7 @@ app.post('/api/admin/colleges/:id/admins', requireAuth, async (req, res) => {
   if (!snap.exists) return res.status(404).json({ error: 'College not found.' });
   const current = new Set(Array.isArray(snap.data().adminEmails) ? snap.data().adminEmails : []);
   if (action === 'add') current.add(email);
-  else if (email !== SUPER_ADMIN_EMAIL) current.delete(email);
+  else if (!isConfiguredSuperAdminEmail(email)) current.delete(email);
   const adminEmails = [...current];
   await ref.update({ adminEmails, updatedAt: nowIso() });
   await writeAudit({
@@ -3767,6 +3782,9 @@ app.post('/api/admin/users/:uid/verify', requireAuth, async (req, res) => {
   const target = uSnap.data();
   if (!isCollegeAdminOf(req.profile, target.collegeId)) {
     return res.status(403).json({ error: 'Cross-college verification denied.', code: 'TENANT_VIOLATION' });
+  }
+  if (isConfiguredSuperAdminEmail(target.email) && (nextStatus !== 'verified' || (req.body.role && req.body.role !== 'super_admin'))) {
+    return res.status(403).json({ error: 'Cannot suspend, reject, or demote a configured Super Admin account.' });
   }
   const updates = {
     verificationStatus: nextStatus,
@@ -4211,8 +4229,8 @@ app.delete('/api/admin/users/:uid', requireAuth, async (req, res) => {
   const uSnap = await uRef.get();
   if (!uSnap.exists) return res.status(404).json({ error: 'User profile not found.' });
   const u = uSnap.data();
-  if (String(u.email || '').toLowerCase() === SUPER_ADMIN_EMAIL) {
-    return res.status(403).json({ error: 'Cannot delete the primary Super Admin account.' });
+  if (isConfiguredSuperAdminEmail(u.email)) {
+    return res.status(403).json({ error: 'Cannot delete a configured Super Admin account.' });
   }
   if (!isCollegeAdminOf(req.profile, u.collegeId)) {
     return res.status(403).json({ error: 'Cross-college user deletion denied.' });
@@ -4233,8 +4251,8 @@ app.delete('/api/admin/users/:uid', requireAuth, async (req, res) => {
 app.delete('/api/me', requireAuth, async (req, res) => {
   const uid = req.authUser.uid;
   const emailLower = String(req.authUser.email || '').toLowerCase();
-  if (emailLower === SUPER_ADMIN_EMAIL) {
-    return res.status(403).json({ error: 'Primary Super Admin account cannot be self-deleted.' });
+  if (isConfiguredSuperAdminEmail(emailLower)) {
+    return res.status(403).json({ error: 'Configured Super Admin account cannot be self-deleted.' });
   }
   const notifSnap = await db.collection('notifications').where('recipientId', '==', uid).get();
   const refs = [
